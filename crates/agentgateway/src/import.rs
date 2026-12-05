@@ -422,7 +422,7 @@ impl ConfigImporter for LiteLlmImporter {
 	}
 
 	fn import(&self, input: &str) -> anyhow::Result<ImportPlan> {
-		let config: LiteLlmConfig =
+		let mut config: LiteLlmConfig =
 			crate::yaml::from_str(input).context("invalid LiteLLM configuration")?;
 		if config.model_list.is_empty() {
 			bail!("LiteLLM configuration does not contain any model_list entries");
@@ -454,6 +454,17 @@ impl ConfigImporter for LiteLlmImporter {
 					.get(&key)
 					.is_some_and(|value| !value.is_null())
 			});
+		let secret_manager = litellm_secret_manager(&config.general_settings);
+		for (index, credential) in config.credential_list.iter_mut().enumerate() {
+			if let Some(Value::Object(values)) = credential.get_mut("credential_values") {
+				review_litellm_secret_references(
+					values,
+					&format!("credential_list[{index}].credential_values"),
+					secret_manager.as_ref(),
+					&mut plan.findings,
+				);
+			}
+		}
 		let mut credentials = LiteLlmCredentials::parse(config.credential_list, &mut plan.findings);
 		let use_rpm_weights = match config.router_settings.get("routing_strategy") {
 			None => true,
@@ -479,8 +490,14 @@ impl ConfigImporter for LiteLlmImporter {
 			&mut plan.findings,
 		);
 		let mut counts = HashMap::<String, usize>::new();
-		for (index, model) in config.model_list.into_iter().enumerate() {
+		for (index, mut model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
+			review_litellm_secret_references(
+				&mut model.litellm_params,
+				&format!("{source_path}.litellm_params"),
+				secret_manager.as_ref(),
+				&mut plan.findings,
+			);
 			let model_id = model
 				.litellm_params
 				.get("model")
@@ -904,6 +921,33 @@ impl ConfigImporter for LiteLlmImporter {
 					|| (section == "environment_variables" && setting == "DATABASE_URL")
 				{
 					report_litellm_database(&mut plan.findings, &format!("{section}.{setting}"));
+					continue;
+				}
+				if section == "general_settings"
+					&& matches!(
+						setting.as_str(),
+						"key_management_system" | "use_azure_key_vault" | "use_google_kms"
+					) {
+					plan.findings.push(ImportFinding {
+						source_path: format!("{section}.{setting}"),
+						status: ImportStatus::Unsupported,
+						message: "agentgateway has no secret manager integration; os.environ/ references are emitted as process environment references"
+							.to_string(),
+					});
+					continue;
+				}
+				if section == "general_settings"
+					&& setting == "key_management_settings"
+					&& let Some(Value::Object(settings)) = values.get(setting)
+					&& !settings.is_empty()
+				{
+					report_unmapped_fields(
+						&mut plan.findings,
+						&format!("{section}.{setting}"),
+						settings,
+						ImportStatus::Unsupported,
+						"LiteLLM secret manager setting has no agentgateway equivalent and was not emitted",
+					);
 					continue;
 				}
 				plan.findings.push(ImportFinding {
@@ -3081,10 +3125,15 @@ fn normalize_environment_references(value: Value) -> Value {
 			Some(environment) => json!(format!("${environment}")),
 			None => json!(value),
 		},
+		// LiteLLM resolves references in mappings, including those nested in lists, but not in
+		// string items of a list.
 		Value::Array(values) => Value::Array(
 			values
 				.into_iter()
-				.map(normalize_environment_references)
+				.map(|value| match value {
+					Value::String(_) => value,
+					value => normalize_environment_references(value),
+				})
 				.collect(),
 		),
 		Value::Object(values) => Value::Object(
@@ -3094,6 +3143,126 @@ fn normalize_environment_references(value: Value) -> Value {
 				.collect(),
 		),
 		value => value,
+	}
+}
+
+/// The LiteLLM secret manager that serves `os.environ/` references ahead of the process environment.
+struct LiteLlmSecretManager {
+	system: String,
+	hosted_keys: Option<Vec<String>>,
+}
+
+fn litellm_secret_manager(general_settings: &Map<String, Value>) -> Option<LiteLlmSecretManager> {
+	// LiteLLM enables Azure Key Vault unless the flag is false, and Google KMS only when it is truthy.
+	let enabled = |flag: &str, truthy: bool| {
+		general_settings.get(flag).is_some_and(|value| match value {
+			Value::Bool(value) => *value,
+			_ if !truthy => true,
+			Value::Null => false,
+			Value::Number(value) => value.as_f64() != Some(0.0),
+			Value::String(value) => !value.is_empty(),
+			Value::Array(value) => !value.is_empty(),
+			Value::Object(value) => !value.is_empty(),
+		})
+	};
+	let system = match general_settings.get("key_management_system") {
+		Some(Value::String(system)) => system.clone(),
+		_ if enabled("use_azure_key_vault", false) => "azure_key_vault".to_string(),
+		_ if enabled("use_google_kms", true) => "google_kms".to_string(),
+		_ => return None,
+	};
+	let settings = general_settings.get("key_management_settings");
+	let setting = |key: &str| settings.and_then(|settings| settings.get(key));
+	if setting("access_mode").and_then(Value::as_str) == Some("write_only") {
+		return None;
+	}
+	let hosted_keys = setting("hosted_keys")
+		.and_then(Value::as_array)
+		.map(|keys| {
+			keys
+				.iter()
+				.filter_map(Value::as_str)
+				.map(str::to_string)
+				.collect()
+		});
+	Some(LiteLlmSecretManager {
+		system,
+		hosted_keys,
+	})
+}
+
+/// Reports `os.environ/` references that a `$NAME` environment reference does not reproduce.
+/// Secret values are never resolved.
+fn review_litellm_secret_references(
+	values: &mut Map<String, Value>,
+	prefix: &str,
+	secret_manager: Option<&LiteLlmSecretManager>,
+	findings: &mut Vec<ImportFinding>,
+) {
+	for (key, value) in values.iter_mut() {
+		let source_path = format!("{prefix}.{key}");
+		let reference = match value {
+			Value::Object(nested) => {
+				review_litellm_secret_references(nested, &source_path, secret_manager, findings);
+				continue;
+			},
+			// LiteLLM resolves references in mappings that are items of a list, not in other items.
+			Value::Array(items) => {
+				for (index, item) in items.iter_mut().enumerate() {
+					if let Value::Object(nested) = item {
+						let source_path = format!("{source_path}[{index}]");
+						review_litellm_secret_references(nested, &source_path, secret_manager, findings);
+					}
+				}
+				continue;
+			},
+			Value::String(reference) => reference,
+			_ => continue,
+		};
+		let Some(name) = reference.strip_prefix("os.environ/") else {
+			continue;
+		};
+		let variable = name
+			.chars()
+			.map(|c| {
+				if c.is_alphanumeric() || c == '_' {
+					c
+				} else {
+					'_'
+				}
+			})
+			.collect::<String>();
+		let secret_manager = secret_manager.filter(|secret_manager| {
+			secret_manager
+				.hosted_keys
+				.as_ref()
+				.is_none_or(|keys| keys.iter().any(|key| key == name))
+		});
+		let message = match secret_manager {
+			_ if variable != name => format!(
+				"LiteLLM secret reference {name:?} is not a valid environment variable name; agentgateway can only reference it as ${variable}, which must be set to the secret"
+			),
+			Some(secret_manager)
+				if matches!(secret_manager.system.as_str(), "google_kms" | "aws_kms") =>
+			{
+				format!(
+					"LiteLLM decrypts environment variable {name:?} with {:?}; agentgateway uses ${name} as written, so it must hold the plaintext secret",
+					secret_manager.system
+				)
+			},
+			Some(secret_manager) => format!(
+				"LiteLLM can read {name:?} from secret manager {:?} before the process environment; agentgateway resolves ${name} from its process environment only, so supply the secret there",
+				secret_manager.system
+			),
+			None => continue,
+		};
+		findings.push(ImportFinding {
+			source_path,
+			status: ImportStatus::Manual,
+			message,
+		});
+		// An unset variable fails the agentgateway load, so the renamed reference cannot go unnoticed.
+		*reference = format!("os.environ/{variable}");
 	}
 }
 
@@ -3645,6 +3814,48 @@ mod tests {
 	#[test]
 	fn normalizes_environment_references_in_all_mapped_values() {
 		assert_litellm_golden("environment-references");
+	}
+
+	#[test]
+	fn reports_secret_manager_references_without_resolving_them() {
+		assert_litellm_golden("secret-manager-references");
+	}
+
+	#[test]
+	fn limits_secret_manager_findings_to_hosted_keys() {
+		assert_litellm_golden("secret-manager-hosted-keys");
+	}
+
+	#[test]
+	fn keeps_environment_references_for_write_only_secret_manager() {
+		assert_litellm_golden("secret-manager-write-only");
+	}
+
+	#[test]
+	fn reports_secret_manager_references_in_mappings_nested_in_lists() {
+		assert_litellm_golden("secret-manager-list-mappings");
+	}
+
+	#[test]
+	fn ignores_falsy_google_kms_flag() {
+		assert_litellm_golden("secret-manager-google-kms-disabled");
+		for (flag, enabled) in [
+			(json!(null), false),
+			(json!(false), false),
+			(json!(0), false),
+			(json!(""), false),
+			(json!(true), true),
+			(json!(1), true),
+			(json!("false"), true),
+		] {
+			let general_settings = json!({ "use_google_kms": flag });
+			let secret_manager = litellm_secret_manager(
+				general_settings
+					.as_object()
+					.expect("general settings object"),
+			);
+			assert_eq!(secret_manager.is_some(), enabled, "{general_settings}");
+		}
 	}
 
 	#[test]

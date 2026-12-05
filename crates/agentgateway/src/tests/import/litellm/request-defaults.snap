@@ -51,7 +51,7 @@ config:
         defaults:
           temperature: $DEFAULT_TEMPERATURE
           stop:
-            - $STOP_SEQUENCE
+            - os.environ/STOP_SEQUENCE
       - name: dropping
         provider: openAI
         params:
