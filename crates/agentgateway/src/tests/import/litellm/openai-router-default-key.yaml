@@ -1,0 +1,36 @@
+credential_list:
+- credential_name: keyed
+  credential_info:
+    description: key and base
+  credential_values:
+    api_key: os.environ/VLLM_API_KEY
+    api_base: http://vllm.internal:8000/v1
+model_list:
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o
+- model_name: local
+  litellm_params:
+    model: ollama/llama3
+    api_base: http://localhost:11434
+- model_name: own-key
+  litellm_params:
+    model: openai/local
+    api_base: http://vllm.internal:8000/v1
+    api_key: os.environ/VLLM_API_KEY
+- model_name: credential-key
+  litellm_params:
+    model: openai/local
+    litellm_credential_name: keyed
+- model_name: claude
+  litellm_params:
+    model: anthropic/claude-sonnet-4-5
+    api_key: os.environ/ANTHROPIC_API_KEY
+- model_name: local-with-key
+  litellm_params:
+    model: ollama/llama3
+    api_base: http://localhost:11434
+    api_key: os.environ/OLLAMA_API_KEY
+router_settings:
+  default_litellm_params:
+    api_key: os.environ/ROUTER_DEFAULT_KEY
