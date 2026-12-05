@@ -1,0 +1,45 @@
+upstreams:
+  primary:
+    status: 500
+  backup: {}
+requests:
+- body:
+    model: fast
+    messages:
+    - role: user
+      content: hi
+  expect:
+    status: 200
+    upstream: backup
+    tried: [primary]
+    upstreamBody:
+      model: gpt-4o-mini
+    upstreamHeaders:
+      authorization: Bearer backup-key
+  # LiteLLM falls back within the failing request; agentgateway fails over on the next one.
+  agentgateway:
+    status: 500
+    upstream: primary
+- body:
+    model: fast
+    messages:
+    - role: user
+      content: hi
+  expect:
+    status: 200
+    upstream: backup
+    tried: [primary]
+    upstreamBody:
+      model: gpt-4o-mini
+    upstreamHeaders:
+      authorization: Bearer backup-key
+  # LiteLLM tries the primary again on every request. agentgateway evicts it once the failing
+  # response has ended, which a request sent straight afterwards can precede.
+  agentgateway:
+    status: 200
+    upstream: backup
+    upstreamBody:
+      model: gpt-4o-mini
+    upstreamHeaders:
+      authorization: Bearer backup-key
+    eventually: true
