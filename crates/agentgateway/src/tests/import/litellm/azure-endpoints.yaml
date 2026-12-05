@@ -1,0 +1,67 @@
+credential_list:
+- credential_name: azure-west
+  credential_info: {}
+  credential_values:
+    api_base: https://west.openai.azure.com
+    api_version: "2024-10-21"
+- credential_name: azure-no-base
+  credential_info: {}
+  credential_values:
+    api_version: "2024-10-21"
+model_list:
+- model_name: dated
+  litellm_params:
+    model: azure/gpt-4o
+    api_base: https://east.openai.azure.com
+    api_version: "2024-10-21"
+- model_name: v1-base
+  litellm_params:
+    model: azure/gpt-4o-mini
+    api_base: https://east.openai.azure.com/openai/v1/
+- model_name: preview
+  litellm_params:
+    model: azure/gpt-4.1
+    api_base: https://east.openai.azure.com
+    api_version: preview
+- model_name: default-version
+  litellm_params:
+    model: azure/gpt-4.1-mini
+    api_base: https://east.openai.azure.com
+- model_name: shared
+  litellm_params:
+    model: azure/gpt-4.1-nano
+    litellm_credential_name: azure-west
+- model_name: foundry
+  litellm_params:
+    model: azure_ai/gpt-4o
+    api_base: https://hub.services.ai.azure.com/api/projects/chat
+- model_name: foundry-v1
+  litellm_params:
+    model: azure_ai/gpt-4o-mini
+    api_base: https://hub.services.ai.azure.com/api/projects/chat/openai/v1
+- model_name: foundry-inference
+  litellm_params:
+    model: azure_ai/Phi-4
+    api_base: https://hub.services.ai.azure.com
+- model_name: foundry-claude
+  litellm_params:
+    model: azure_ai/claude-sonnet-4-5
+    api_base: https://hub.services.ai.azure.com/api/projects/chat
+- model_name: v1-base-dated
+  litellm_params:
+    model: azure/gpt-4o
+    api_base: https://east.openai.azure.com/openai/v1
+    api_version: "2024-10-21"
+- model_name: custom-host
+  litellm_params:
+    model: azure/gpt-4o
+    api_base: https://azure.gateway.example
+    api_version: "2024-10-21"
+- model_name: missing
+  litellm_params:
+    model: azure/gpt-4o
+    api_version: "2024-10-21"
+- model_name: shared-missing
+  litellm_params:
+    model: azure/gpt-4o
+    litellm_credential_name: azure-no-base

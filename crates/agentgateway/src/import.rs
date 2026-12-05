@@ -421,6 +421,12 @@ impl ConfigImporter for LiteLlmImporter {
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
+			let model_id = model
+				.litellm_params
+				.get("model")
+				.and_then(Value::as_str)
+				.unwrap_or_default()
+				.to_string();
 			let deployment = counts.entry(model.model_name.clone()).or_default();
 			*deployment += 1;
 			let internal_name = imported_model_name(self.source(), &model.model_name, *deployment);
@@ -435,7 +441,14 @@ impl ConfigImporter for LiteLlmImporter {
 			else {
 				continue;
 			};
+			let mut endpoint_path = format!("{source_path}.litellm_params");
 			if let Some(credential_name) = credential_name {
+				if !imported.params.contains_key("baseUrl")
+					&& let Some(credential) = credentials.entries.get(&credential_name)
+					&& credential.params.contains_key("baseUrl")
+				{
+					endpoint_path = format!("{}.credential_values", credential.source_path);
+				}
 				credentials.apply(
 					self.source(),
 					&source_path,
@@ -444,6 +457,31 @@ impl ConfigImporter for LiteLlmImporter {
 					&mut imported,
 					&mut plan,
 				);
+			}
+			let azure_params = match &imported.provider {
+				ImportedModelProvider::Inline(provider) => {
+					(provider == "azure").then_some(&mut imported.params)
+				},
+				ImportedModelProvider::Reference(reference) => plan
+					.providers
+					.iter_mut()
+					.find(|provider| &provider.name == reference && provider.provider == "azure")
+					.map(|provider| &mut provider.params),
+			};
+			if let Some(params) = azure_params
+				&& !map_azure_endpoint(params, &model_id, &endpoint_path, &mut plan.findings)
+			{
+				plan
+					.findings
+					.retain(|finding| finding.source_path != source_path);
+				plan.findings.push(ImportFinding {
+					source_path: format!("{endpoint_path}.api_base"),
+					status: ImportStatus::Manual,
+					message: format!(
+						"LiteLLM endpoint for {model_id:?} cannot be derived from api_base as an agentgateway Azure resource; the model was not emitted"
+					),
+				});
+				continue;
 			}
 			plan
 				.routes
@@ -1601,6 +1639,130 @@ fn move_litellm_provider_params(source: &mut Map<String, Value>, target: &mut Ma
 	}
 }
 
+/// LiteLLM sends all three to the Azure v1 API.
+fn is_azure_v1_version(version: &str) -> bool {
+	matches!(version, "v1" | "preview" | "latest")
+}
+
+/// Sets the resource parameters agentgateway requires for an Azure model.
+/// Returns false when LiteLLM's upstream URL for the deployment cannot be reproduced.
+fn map_azure_endpoint(
+	params: &mut Map<String, Value>,
+	model_id: &str,
+	source_prefix: &str,
+	findings: &mut Vec<ImportFinding>,
+) -> bool {
+	if params.contains_key("azureResourceName")
+		|| map_azure_resource(params, model_id, source_prefix, findings)
+	{
+		return true;
+	}
+	// Both gateways append the dated deployments path to the base URL, so it can stay as is.
+	let dated = params
+		.get("azureApiVersion")
+		.and_then(Value::as_str)
+		.is_some_and(|version| !is_azure_v1_version(version));
+	let appendable = params
+		.get("baseUrl")
+		.and_then(Value::as_str)
+		.is_some_and(|base_url| {
+			base_url.starts_with('$')
+				|| url::Url::parse(base_url)
+					.is_ok_and(|url| url.query().is_none() && !url.path().contains("/openai/deployments"))
+		});
+	if !dated || !appendable || split_provider(model_id).0.eq_ignore_ascii_case("azure_ai") {
+		return false;
+	}
+	params.insert("azureResourceName".to_string(), json!("unused"));
+	params.insert("azureResourceType".to_string(), json!("openAI"));
+	findings.push(ImportFinding {
+		source_path: format!("{source_prefix}.api_base"),
+		status: ImportStatus::Approximate,
+		message: "Kept api_base as baseUrl with a placeholder azureResourceName, which agentgateway ignores while baseUrl is set; the upstream URL matches LiteLLM only when api_base is an Azure OpenAI endpoint without a deployment path"
+			.to_string(),
+	});
+	true
+}
+
+/// Replaces a literal Azure `baseUrl` with the resource it names.
+fn map_azure_resource(
+	params: &mut Map<String, Value>,
+	model_id: &str,
+	source_prefix: &str,
+	findings: &mut Vec<ImportFinding>,
+) -> bool {
+	let Some(url) = params
+		.get("baseUrl")
+		.and_then(Value::as_str)
+		.and_then(|base_url| url::Url::parse(base_url).ok())
+		.filter(|url| url.scheme() == "https" && url.port().is_none() && url.query().is_none())
+	else {
+		return false;
+	};
+	let host = url.host_str().unwrap_or_default();
+	let path = url.path().trim_end_matches('/');
+	let (provider, model) = split_provider(model_id);
+	let version = params.get("azureApiVersion").and_then(Value::as_str);
+	let has_version = version.is_some();
+	let v1_version = version.is_some_and(is_azure_v1_version);
+	let (name, resource_type, project, v1) = if provider.eq_ignore_ascii_case("azure_ai") {
+		let model = model.to_ascii_lowercase();
+		// LiteLLM serves these models from routes other than the project's OpenAI v1 API.
+		if ["claude", "agents/", "model_router", "model-router"]
+			.iter()
+			.any(|route| model.contains(route))
+		{
+			return false;
+		}
+		let project = path
+			.strip_suffix("/openai/v1")
+			.unwrap_or(path)
+			.strip_prefix("/api/projects/");
+		let (Some(name), Some(project)) = (host.strip_suffix(".services.ai.azure.com"), project) else {
+			return false;
+		};
+		(name, "foundry", Some(project), false)
+	} else {
+		let Some(name) = host.strip_suffix(".openai.azure.com") else {
+			return false;
+		};
+		let v1 = match path {
+			"" => v1_version,
+			"/openai/v1" if v1_version || !has_version => true,
+			_ => return false,
+		};
+		(name, "openAI", None, v1)
+	};
+	if name.is_empty()
+		|| name.contains('.')
+		|| project.is_some_and(|project| project.is_empty() || project.contains('/'))
+	{
+		return false;
+	}
+	params.remove("baseUrl");
+	params.insert("azureResourceName".to_string(), json!(name));
+	params.insert("azureResourceType".to_string(), json!(resource_type));
+	if v1 {
+		params.insert("azureApiVersion".to_string(), json!("v1"));
+	} else if project.is_none() && !has_version {
+		findings.push(ImportFinding {
+			source_path: format!("{source_prefix}.api_version"),
+			status: ImportStatus::Manual,
+			message: "LiteLLM api_version is not set, so LiteLLM calls its default dated Azure API while agentgateway calls the v1 API; set azureApiVersion to keep the dated API"
+				.to_string(),
+		});
+	}
+	if let Some(project) = project {
+		params.insert("azureProjectName".to_string(), json!(project));
+	}
+	findings.push(ImportFinding {
+		source_path: format!("{source_prefix}.api_base"),
+		status: ImportStatus::Exact,
+		message: format!("Mapped Azure endpoint to azureResourceName {name:?}"),
+	});
+	true
+}
+
 fn take_litellm_extra_headers(
 	source: &mut Map<String, Value>,
 	source_prefix: &str,
@@ -2430,6 +2592,31 @@ mod tests {
 	#[test]
 	fn maps_litellm_cooldown_settings_to_model_health_eviction() {
 		assert_litellm_golden("cooldown-eviction");
+	}
+
+	#[test]
+	fn maps_azure_endpoints_to_resource_parameters() {
+		assert_litellm_golden("azure-endpoints");
+	}
+
+	#[tokio::test]
+	async fn imported_azure_endpoints_pass_native_normalization() {
+		let input = fs::read_to_string(fixture_path("azure-endpoints")).expect("fixture");
+		let result = import_config("litellm", &input).expect("import");
+		let yaml = crate::yaml::to_string(&result.config).expect("yaml");
+		crate::types::local::NormalizedLocalConfig::from(
+			&crate::config::parse_config("{}".to_string(), None).expect("config"),
+			&crate::resource_manager::ResourceFetcher::files_only(),
+			crate::types::agent::ListenerTarget {
+				gateway_name: "name".into(),
+				gateway_namespace: "ns".into(),
+				listener_name: None,
+				port: None,
+			},
+			&yaml,
+		)
+		.await
+		.expect("generated Azure models must load");
 	}
 
 	#[test]
