@@ -39,6 +39,8 @@ pub struct ImportedProvider {
 	pub provider: String,
 	pub params: Map<String, Value>,
 	pub request_headers: IndexMap<String, String>,
+	/// Backend authentication emitted as the provider's `defaults.auth`.
+	pub auth: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -55,6 +57,8 @@ pub struct ImportedModel {
 	pub defaults: Map<String, Value>,
 	pub request_headers: IndexMap<String, String>,
 	pub request_headers_override_defaults: bool,
+	/// Backend authentication emitted as the model's `auth`. When unset, the provider default applies.
+	pub auth: Option<Value>,
 	pub weight: usize,
 	/// False when the deployment overrides source-wide health settings, so
 	/// [`ImportPlan::model_health`] is not applied to it.
@@ -145,6 +149,20 @@ pub fn import_config_with_options(
 	emit(importer.source(), plan, options)
 }
 
+/// A key sent in a header of its own leaves the caller's `Authorization` header in place, which
+/// LiteLLM never forwards, so it is removed unless the source sets it.
+fn request_headers(set: &IndexMap<String, String>, auth: Option<&Value>) -> Value {
+	let mut headers = json!({"set": set});
+	if auth.is_some_and(|auth| auth["key"]["location"]["header"].is_object())
+		&& !set
+			.keys()
+			.any(|name| name.eq_ignore_ascii_case("authorization"))
+	{
+		headers["remove"] = json!(["authorization"]);
+	}
+	headers
+}
+
 fn importers() -> Vec<Box<dyn ConfigImporter>> {
 	vec![Box::new(LiteLlmImporter)]
 }
@@ -206,11 +224,22 @@ fn emit(source: &str, plan: ImportPlan, options: &ImportOptions) -> anyhow::Resu
 					Value::Object(model.defaults.clone()),
 				);
 			}
-			if model.request_headers_override_defaults || !model.request_headers.is_empty() {
-				value.insert(
-					"requestHeaders".to_string(),
-					json!({"set": model.request_headers}),
-				);
+			let provider_auth = providers
+				.iter()
+				.find(|provider| matches!(&model.provider, ImportedModelProvider::Reference(name) if name == &provider.name))
+				.and_then(|provider| provider.auth.as_ref());
+			let headers = request_headers(
+				&model.request_headers,
+				model.auth.as_ref().or(provider_auth),
+			);
+			if model.request_headers_override_defaults
+				|| !model.request_headers.is_empty()
+				|| (model.auth.is_some() && headers.get("remove").is_some())
+			{
+				value.insert("requestHeaders".to_string(), headers);
+			}
+			if let Some(auth) = &model.auth {
+				value.insert("auth".to_string(), auth.clone());
 			}
 			if model.inherits_model_health
 				&& let Some(health) = &model_health
@@ -259,13 +288,12 @@ fn emit(source: &str, plan: ImportPlan, options: &ImportOptions) -> anyhow::Resu
 					("provider".to_string(), json!(provider.provider)),
 					("params".to_string(), Value::Object(provider.params)),
 				]);
-				if !provider.request_headers.is_empty() {
-					value.insert(
-						"defaults".to_string(),
-						json!({
-							"requestHeaders": {"set": provider.request_headers}
-						}),
-					);
+				let headers = request_headers(&provider.request_headers, provider.auth.as_ref());
+				if !provider.request_headers.is_empty() || headers.get("remove").is_some() {
+					value.insert("defaults".to_string(), json!({"requestHeaders": headers}));
+				}
+				if let Some(auth) = provider.auth {
+					value.entry("defaults").or_insert_with(|| json!({}))["auth"] = auth;
 				}
 				Value::Object(value)
 			})
@@ -362,6 +390,7 @@ struct LiteLlmCredential {
 	provider_hint: Option<String>,
 	params: Map<String, Value>,
 	base_key: &'static str,
+	azure_auth: Map<String, Value>,
 	upstream_headers: LiteLlmUpstreamHeaders,
 }
 
@@ -419,6 +448,8 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let azure_refresh =
+			config.litellm_settings.get("enable_azure_ad_token_refresh") == Some(&json!(true));
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -429,15 +460,30 @@ impl ConfigImporter for LiteLlmImporter {
 				.unwrap_or_default()
 				.to_string();
 			let mut base_key = azure_base_key(&model.litellm_params);
+			let credential = model
+				.litellm_params
+				.get("litellm_credential_name")
+				.and_then(Value::as_str)
+				.and_then(|name| credentials.entries.get(name));
+			let key_credential = credential.filter(|credential| credential.params.contains_key("apiKey"));
+			let key_path = match key_credential {
+				Some(credential) if (model.litellm_params.get("api_key")).is_none_or(is_litellm_unset) => {
+					format!("{}.credential_values", credential.source_path)
+				},
+				_ => format!("{source_path}.litellm_params"),
+			};
 			let deployment = counts.entry(model.model_name.clone()).or_default();
 			*deployment += 1;
 			let internal_name = imported_model_name(self.source(), &model.model_name, *deployment);
+			let model_findings = plan.findings.len();
 			let Some((public_name, mut imported, credential_name, model_upstream_headers)) =
 				import_litellm_model(
 					internal_name.clone(),
 					model,
 					&source_path,
 					use_rpm_weights,
+					credential,
+					azure_refresh,
 					&mut plan.findings,
 				)
 			else {
@@ -479,25 +525,50 @@ impl ConfigImporter for LiteLlmImporter {
 					&& credential.is_some_and(|credential| {
 						credential.base_key == "base_url" && credential.params.contains_key("baseUrl")
 					});
-				if shadowed
-					|| !map_azure_endpoint(
+				let mapped = !shadowed
+					&& map_azure_endpoint(
 						&mut params,
 						&model_id,
 						&endpoint_path,
 						base_key,
 						&mut Vec::new(),
-					)
-					|| shared.is_some_and(|provider| provider.params != params)
-				{
+					);
+				map_azure_api_key(&mut params, &mut None, &key_path, &mut Vec::new());
+				// LiteLLM's dated client refuses a static token next to another credential.
+				let rejected = mapped
+					&& is_azure_dated(&params)
+					&& plan.findings[model_findings..]
+						.iter()
+						.any(|finding| finding.message.ends_with(LITELLM_AZURE_TOKEN_UNUSED));
+				if rejected || !mapped || shared.is_some_and(|provider| provider.params != params) {
 					plan
 						.findings
 						.retain(|finding| finding.source_path != source_path);
+					let params_path = format!("{source_path}.litellm_params.");
+					for finding in &mut plan.findings[model_findings..] {
+						if (finding.status == ImportStatus::Exact
+							&& finding.source_path.starts_with(&params_path))
+							|| finding.message.starts_with(LITELLM_AZURE_AUTH_MAPPED)
+						{
+							finding.status = ImportStatus::Manual;
+							finding.message.push_str(", but the model was not emitted");
+						}
+					}
+					let (source_path, message) = if rejected {
+						let message = "LiteLLM rejects azure_ad_token next to api_key or a service principal on dated API versions; the model was not emitted";
+						(source_path, message.to_string())
+					} else {
+						(
+							format!("{endpoint_path}.{base_key}"),
+							format!(
+								"LiteLLM endpoint for {model_id:?} cannot be derived from {base_key} as an agentgateway Azure resource; the model was not emitted"
+							),
+						)
+					};
 					plan.findings.push(ImportFinding {
-						source_path: format!("{endpoint_path}.{base_key}"),
+						source_path,
 						status: ImportStatus::Manual,
-						message: format!(
-							"LiteLLM endpoint for {model_id:?} cannot be derived from {base_key} as an agentgateway Azure resource; the model was not emitted"
-						),
+						message,
 					});
 					continue;
 				}
@@ -512,17 +583,17 @@ impl ConfigImporter for LiteLlmImporter {
 					&mut plan,
 				);
 			}
-			let azure_params = match &imported.provider {
+			let mut azure = match &imported.provider {
 				ImportedModelProvider::Inline(provider) => {
-					(provider == "azure").then_some(&mut imported.params)
+					(provider == "azure").then_some((&mut imported.params, &mut imported.auth))
 				},
 				ImportedModelProvider::Reference(reference) => plan
 					.providers
 					.iter_mut()
 					.find(|provider| &provider.name == reference && provider.provider == "azure")
-					.map(|provider| &mut provider.params),
+					.map(|provider| (&mut provider.params, &mut provider.auth)),
 			};
-			if let Some(params) = azure_params
+			if let Some((params, _)) = &mut azure
 				&& !params.contains_key("azureResourceName")
 			{
 				map_azure_endpoint(
@@ -532,6 +603,9 @@ impl ConfigImporter for LiteLlmImporter {
 					base_key,
 					&mut plan.findings,
 				);
+			}
+			if let Some((params, auth)) = azure {
+				map_azure_api_key(params, auth, &key_path, &mut plan.findings);
 			}
 			plan
 				.routes
@@ -746,6 +820,15 @@ impl ConfigImporter for LiteLlmImporter {
 			}
 			if setting == "database_url" {
 				report_litellm_database(&mut plan.findings, &format!("litellm_settings.{setting}"));
+				continue;
+			}
+			if setting == "enable_azure_ad_token_refresh" && value == &json!(true) {
+				plan.findings.push(ImportFinding {
+					source_path: format!("litellm_settings.{setting}"),
+					status: ImportStatus::Approximate,
+					message: "Azure models without a configured credential use agentgateway's implicit Azure credential chain, which can select a different identity than LiteLLM's default Azure credential"
+						.to_string(),
+				});
 				continue;
 			}
 			plan.findings.push(ImportFinding {
@@ -1150,6 +1233,10 @@ impl LiteLlmCredentials {
 			let mut params = Map::new();
 			let base_key = azure_base_key(&credential_values);
 			move_litellm_provider_params(&mut credential_values, &mut params);
+			let azure_auth = LITELLM_AZURE_AUTH_PARAMS
+				.into_iter()
+				.filter_map(|key| Some((key.to_string(), credential_values.remove(key)?)))
+				.collect();
 			let extra_headers = take_litellm_extra_headers(
 				&mut credential_values,
 				&format!("{source_path}.credential_values"),
@@ -1174,6 +1261,7 @@ impl LiteLlmCredentials {
 				provider_hint,
 				params,
 				base_key,
+				azure_auth,
 				upstream_headers: LiteLlmUpstreamHeaders {
 					organization,
 					extra_headers,
@@ -1322,12 +1410,21 @@ impl LiteLlmCredentials {
 			);
 		}
 		if credential.params.is_empty() && credential_request_headers.is_empty() {
+			let (status, message) = if provider == "azure" && !credential.azure_auth.is_empty() {
+				(
+					ImportStatus::Exact,
+					"holds only Entra ID values, each reported at its own path",
+				)
+			} else {
+				(
+					ImportStatus::Manual,
+					"contains no supported provider values and was not applied",
+				)
+			};
 			plan.findings.push(ImportFinding {
 				source_path: reference_path,
-				status: ImportStatus::Manual,
-				message: format!(
-					"LiteLLM credential {credential_name:?} contains no supported provider values and was not applied"
-				),
+				status,
+				message: format!("LiteLLM credential {credential_name:?} {message}"),
 			});
 			return;
 		}
@@ -1370,6 +1467,7 @@ impl LiteLlmCredentials {
 					provider,
 					params: credential.params.clone(),
 					request_headers: credential_request_headers,
+					auth: None,
 				});
 				self.emitted.insert(key, provider_name.clone());
 				provider_name
@@ -1402,6 +1500,8 @@ fn import_litellm_model(
 	model: LiteLlmModel,
 	source_path: &str,
 	use_rpm_weights: bool,
+	credential: Option<&LiteLlmCredential>,
+	azure_refresh: bool,
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1497,6 +1597,44 @@ fn import_litellm_model(
 		});
 		return None;
 	}
+	if provider == "azure" && params.get("api_key").is_some_and(is_litellm_unset) {
+		params.remove("api_key");
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.litellm_params.api_key"),
+			status: ImportStatus::Exact,
+			message: LITELLM_UNSET.to_string(),
+		});
+	}
+	let has_api_key = params.contains_key("api_key")
+		|| credential.is_some_and(|credential| {
+			credential
+				.params
+				.get("apiKey")
+				.is_some_and(|api_key| !is_litellm_unset(api_key))
+		});
+	let auth = match provider {
+		"azure" => take_litellm_azure_auth(
+			&mut params,
+			credential,
+			has_api_key,
+			azure_refresh,
+			source_path,
+			findings,
+		)
+		.ok()?,
+		_ => {
+			if let Some(credential) = credential {
+				report_unmapped_fields(
+					findings,
+					&format!("{}.credential_values", credential.source_path),
+					&credential.azure_auth,
+					ImportStatus::Manual,
+					"LiteLLM credential value requires manual review and was not emitted",
+				);
+			}
+			None
+		},
+	};
 
 	let mut output_params = Map::new();
 	if !upstream_model.contains('*') {
@@ -1625,6 +1763,7 @@ fn import_litellm_model(
 			defaults,
 			request_headers,
 			request_headers_override_defaults: false,
+			auth,
 			weight,
 			inherits_model_health: !health_override,
 		},
@@ -1689,6 +1828,13 @@ fn move_litellm_provider_params(source: &mut Map<String, Value>, target: &mut Ma
 			normalize_environment_references(api_key),
 		);
 	}
+}
+
+const LITELLM_UNSET: &str = "LiteLLM reads a null or empty value as unset; it was not emitted";
+
+/// LiteLLM reads a null or empty credential parameter as unset.
+fn is_litellm_unset(value: &Value) -> bool {
+	value.is_null() || value == ""
 }
 
 /// LiteLLM sends all three to the Azure v1 API.
@@ -1781,6 +1927,202 @@ fn map_azure_endpoint(
 		});
 	}
 	true
+}
+
+/// Whether LiteLLM calls the deployment with its dated Azure OpenAI client.
+fn is_azure_dated(params: &Map<String, Value>) -> bool {
+	let version = params.get("azureApiVersion").and_then(Value::as_str);
+	!version.is_some_and(is_azure_v1_version)
+		&& params.get("azureResourceType") == Some(&json!("openAI"))
+}
+
+/// LiteLLM sends an Azure API key as `api-key`, except to the v1 API and Foundry projects, where
+/// it is a bearer token like agentgateway's `apiKey`.
+fn map_azure_api_key(
+	params: &mut Map<String, Value>,
+	auth: &mut Option<Value>,
+	source_prefix: &str,
+	findings: &mut Vec<ImportFinding>,
+) {
+	if params.get("apiKey").is_some_and(is_litellm_unset) {
+		params.shift_remove("apiKey");
+	}
+	let version = params.get("azureApiVersion").and_then(Value::as_str);
+	if !is_azure_dated(params) {
+		return;
+	}
+	// An environment reference may resolve to a v1 version, where LiteLLM sends a bearer token.
+	let status = match version {
+		Some(version) if version.starts_with('$') => ImportStatus::Approximate,
+		_ => ImportStatus::Exact,
+	};
+	let Some(key) = params.shift_remove("apiKey") else {
+		return;
+	};
+	*auth = Some(json!({"key": {"value": key, "location": {"header": {"name": "api-key"}}}}));
+	findings.push(ImportFinding {
+		source_path: format!("{source_prefix}.api_key"),
+		status,
+		message: "Mapped api_key to backend auth in the api-key header, where LiteLLM sends it for dated Azure API versions; the caller's Authorization header is removed, as LiteLLM does not forward it"
+			.to_string(),
+	});
+}
+
+const LITELLM_AZURE_SERVICE_PRINCIPAL_PARAMS: [&str; 3] =
+	["tenant_id", "client_id", "client_secret"];
+const LITELLM_AZURE_AUTH_PARAMS: [&str; 7] = [
+	"azure_ad_token",
+	"tenant_id",
+	"client_id",
+	"client_secret",
+	"azure_scope",
+	"azure_username",
+	"azure_password",
+];
+const LITELLM_AZURE_AUTH_MAPPED: &str = "Mapped to the model's backend auth";
+const LITELLM_AZURE_TOKEN_UNUSED: &str =
+	", and rejects the pair on dated API versions; it was not emitted";
+
+/// Maps LiteLLM Entra ID parameters to the model's `auth`, in LiteLLM's order of precedence:
+/// `api_key`, a service principal, then a static token. LiteLLM fills parameters the model does
+/// not set from its credential. Returns `Err` when the deployment authenticates with an identity
+/// agentgateway cannot represent, so it must not be emitted.
+fn take_litellm_azure_auth(
+	source: &mut Map<String, Value>,
+	credential: Option<&LiteLlmCredential>,
+	has_api_key: bool,
+	refresh: bool,
+	source_path: &str,
+	findings: &mut Vec<ImportFinding>,
+) -> Result<Option<Value>, ()> {
+	let mut report = |path: &str, status, message: String| {
+		findings.push(ImportFinding {
+			source_path: path.to_string(),
+			status,
+			message,
+		});
+	};
+	let values = LITELLM_AZURE_AUTH_PARAMS
+		.into_iter()
+		.filter_map(|key| {
+			let model =
+				(source.remove(key)).map(|value| (value, format!("{source_path}.litellm_params")));
+			let credential = credential.and_then(|credential| {
+				let path = format!("{}.credential_values", credential.source_path);
+				Some((credential.azure_auth.get(key)?.clone(), path))
+			});
+			// LiteLLM requests an empty azure_scope as it is written.
+			let (set, unset) = model
+				.into_iter()
+				.chain(credential)
+				.map(|(value, path)| (value, format!("{path}.{key}")))
+				.partition::<Vec<_>, _>(|(value, _)| {
+					!is_litellm_unset(value) || (key == "azure_scope" && value == "")
+				});
+			for (_, path) in unset {
+				report(&path, ImportStatus::Exact, LITELLM_UNSET.to_string());
+			}
+			let (value, path) = set.into_iter().next()?;
+			Some((key, (normalize_environment_references(value), path)))
+		})
+		.collect::<IndexMap<_, _>>();
+	let text = |key: &str| values.get(key).and_then(|(value, _)| value.as_str());
+	let has = |keys: &[&str]| keys.iter().any(|key| values.contains_key(*key));
+	let outcome = if has_api_key {
+		Ok((None, &[][..], "with api_key"))
+	} else if values.values().any(|(value, _)| !value.is_string()) {
+		Err((
+			ImportStatus::Manual,
+			"LiteLLM Azure credential parameters must be strings",
+		))
+	} else if let [Some(tenant_id), Some(client_id), Some(client_secret)] =
+		LITELLM_AZURE_SERVICE_PRINCIPAL_PARAMS.map(text)
+	{
+		let mut azure = json!({"explicitConfig": {"clientSecret": {
+			"tenant_id": tenant_id,
+			"client_id": client_id,
+			"client_secret": client_secret,
+		}}});
+		if let Some(scope) = text("azure_scope") {
+			azure["scopes"] = json!([scope]);
+		}
+		Ok((
+			Some(json!({"azure": azure})),
+			&["tenant_id", "client_id", "client_secret", "azure_scope"][..],
+			"with the service principal",
+		))
+	} else if text("azure_username").is_some() && text("azure_password").is_some() {
+		Err((
+			ImportStatus::Unsupported,
+			"agentgateway has no username and password Azure credential",
+		))
+	} else if text("azure_ad_token").is_some_and(|token| token.starts_with("oidc/")) {
+		Err((
+			ImportStatus::Manual,
+			"agentgateway cannot exchange a configured OIDC token for an Entra ID token",
+		))
+	} else if has(&LITELLM_AZURE_SERVICE_PRINCIPAL_PARAMS) {
+		Err((
+			ImportStatus::Manual,
+			"LiteLLM completes a partial service principal from AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET, which agentgateway cannot combine with configured values",
+		))
+	} else if refresh && has(&["azure_ad_token", "azure_scope"]) {
+		Err((
+			ImportStatus::Manual,
+			"With enable_azure_ad_token_refresh LiteLLM authenticates with its default Azure credential, requesting azure_scope and not sending azure_ad_token, which the importer does not map",
+		))
+	} else if let Some(token) = text("azure_ad_token") {
+		Ok((
+			Some(json!({"key": {"value": token}})),
+			&["azure_ad_token"][..],
+			"with azure_ad_token",
+		))
+	} else {
+		Ok((None, &[][..], "without an Entra ID token request"))
+	};
+	match outcome {
+		Ok((auth, mapped, credential)) => {
+			for (key, (_, path)) in &values {
+				let (status, message) = if *key == "azure_ad_token" && mapped.contains(key) {
+					let message = format!(
+						"{LITELLM_AZURE_AUTH_MAPPED}; LiteLLM authenticates with AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET instead when its environment sets all three"
+					);
+					(ImportStatus::Approximate, message)
+				} else if mapped.contains(key) {
+					(ImportStatus::Exact, LITELLM_AZURE_AUTH_MAPPED.to_string())
+				} else {
+					let unused = match *key {
+						"azure_ad_token" => LITELLM_AZURE_TOKEN_UNUSED,
+						_ => "; it was not emitted",
+					};
+					let message = format!(
+						"LiteLLM does not use this parameter when it authenticates {credential}{unused}"
+					);
+					(ImportStatus::Manual, message)
+				};
+				report(path, status, message);
+			}
+			Ok(auth)
+		},
+		Err((status, reason)) => {
+			for (_, path) in values.values() {
+				report(path, status, format!("{reason}; the model was not emitted"));
+			}
+			let reference = format!("{source_path}.litellm_params.");
+			if values
+				.values()
+				.all(|(_, path)| !path.starts_with(&reference))
+			{
+				let path = format!("{reference}litellm_credential_name");
+				report(
+					&path,
+					status,
+					format!("{reason}; the model was not emitted"),
+				);
+			}
+			Err(())
+		},
+	}
 }
 
 /// Replaces a literal Azure `baseUrl` with the resource it names.
@@ -2697,24 +3039,150 @@ mod tests {
 		assert_litellm_golden("azure-endpoints");
 	}
 
-	#[tokio::test]
-	async fn imported_azure_endpoints_pass_native_normalization() {
-		let input = fs::read_to_string(fixture_path("azure-endpoints")).expect("fixture");
+	#[test]
+	fn maps_azure_authentication() {
+		assert_litellm_golden("azure-auth");
+	}
+
+	#[test]
+	fn sends_azure_api_keys_as_litellm_does_and_drops_unrepresentable_identities() {
+		let input = fs::read_to_string(fixture_path("azure-auth")).expect("fixture");
 		let result = import_config("litellm", &input).expect("import");
-		let yaml = crate::yaml::to_string(&result.config).expect("yaml");
-		crate::types::local::NormalizedLocalConfig::from(
-			&crate::config::parse_config("{}".to_string(), None).expect("config"),
-			&crate::resource_manager::ResourceFetcher::files_only(),
-			crate::types::agent::ListenerTarget {
-				gateway_name: "name".into(),
-				gateway_namespace: "ns".into(),
-				listener_name: None,
-				port: None,
-			},
-			&yaml,
-		)
-		.await
-		.expect("generated Azure models must load");
+		let model = |name: &str| {
+			imported_models(&result)
+				.iter()
+				.find(|model| model["name"] == name)
+		};
+		let dated = model("key-dated").expect("key-dated emitted");
+		assert_eq!(
+			dated["auth"],
+			json!({"key": {"value": "$AZURE_EAST_KEY", "location": {"header": {"name": "api-key"}}}})
+		);
+		assert!(dated["params"].get("apiKey").is_none());
+		// LiteLLM does not forward the caller's Authorization header.
+		assert_eq!(dated["requestHeaders"]["remove"], json!(["authorization"]));
+		let providers = result.config["llm"]["providers"]
+			.as_array()
+			.expect("generated providers");
+		assert_eq!(
+			providers[0]["defaults"]["requestHeaders"]["remove"],
+			json!(["authorization"])
+		);
+		for name in ["key-dated-authorization", "key-v1", "sp-dated"] {
+			let kept = model(name).unwrap_or_else(|| panic!("{name} emitted"));
+			assert!(kept["requestHeaders"].get("remove").is_none(), "{name}");
+		}
+		assert_eq!(
+			model("key-v1").expect("key-v1 emitted")["params"]["apiKey"],
+			"$AZURE_EAST_KEY"
+		);
+		assert_eq!(
+			model("sp-dated").expect("sp-dated emitted")["auth"]["azure"]["explicitConfig"]["clientSecret"],
+			json!({
+				"tenant_id": "11111111-1111-1111-1111-111111111111",
+				"client_id": "sp-dated-client",
+				"client_secret": "$AZURE_CLIENT_SECRET",
+			})
+		);
+		for name in [
+			"sp-partial",
+			"oidc-dated",
+			"userpass-dated",
+			"non-string",
+			"sp-missing-base",
+			"token-credential-missing-base",
+			"partial-credential",
+			"token-key-dated",
+			"sp-token-dated",
+			"token-credential-key",
+			"partial-token-v1",
+		] {
+			assert!(model(name).is_none(), "{name} must not be emitted");
+		}
+		assert_eq!(
+			find_status(
+				&result,
+				"model_list[26].litellm_params.litellm_credential_name"
+			),
+			ImportStatus::Manual
+		);
+		// A service principal in LiteLLM's environment replaces a static token.
+		assert_eq!(
+			find_status(&result, "model_list[5].litellm_params.azure_ad_token"),
+			ImportStatus::Approximate
+		);
+		// LiteLLM reads a null or empty value as unset.
+		let null_key = model("null-key-sp").expect("null-key-sp emitted");
+		assert!(null_key["params"].get("apiKey").is_none());
+		assert_eq!(
+			null_key["auth"]["azure"]["explicitConfig"]["clientSecret"]["client_id"],
+			"null-key-client"
+		);
+		assert_eq!(
+			model("empty-key-token-v1").expect("empty-key-token-v1 emitted")["auth"],
+			json!({"key": {"value": "$AZURE_AD_TOKEN"}})
+		);
+		assert_eq!(
+			model("null-key-credential").expect("null-key-credential emitted")["provider"],
+			json!({"reference": "imported/litellm/azure-key"})
+		);
+		let null_scope = model("sp-null-scope").expect("sp-null-scope emitted");
+		assert!(null_scope["auth"]["azure"].get("scopes").is_none());
+		// LiteLLM fills what a model leaves unset from its credential.
+		for (name, client_id) in [
+			("sp-credential", "credential-client"),
+			("sp-credential-client", "model-client"),
+			("partial-credential-secret", "partial-client"),
+		] {
+			assert_eq!(
+				model(name).expect(name)["auth"]["azure"]["explicitConfig"]["clientSecret"]["client_id"],
+				client_id
+			);
+		}
+		assert_eq!(
+			model("token-credential").expect("token-credential emitted")["auth"],
+			json!({"key": {"value": "$AZURE_AD_TOKEN"}})
+		);
+		assert_eq!(
+			model("sp-credential-key").expect("sp-credential-key emitted")["auth"]["key"]["value"],
+			"$AZURE_WEST_KEY"
+		);
+	}
+
+	#[test]
+	fn drops_azure_models_litellm_serves_with_its_default_credential() {
+		assert_litellm_golden("azure-auth-refresh");
+		let input = fs::read_to_string(fixture_path("azure-auth-refresh")).expect("fixture");
+		let result = import_config("litellm", &input).expect("import");
+		let emitted = imported_models(&result)
+			.iter()
+			.map(|model| model["name"].as_str().expect("name"))
+			.collect::<Vec<_>>();
+		assert_eq!(
+			emitted,
+			["key-v1", "sp-dated", "token-key-v1", "none-dated"]
+		);
+	}
+
+	#[tokio::test]
+	async fn imported_azure_models_pass_native_normalization() {
+		for name in ["azure-endpoints", "azure-auth", "azure-auth-refresh"] {
+			let input = fs::read_to_string(fixture_path(name)).expect("fixture");
+			let result = import_config("litellm", &input).expect("import");
+			crate::types::local::NormalizedLocalConfig::from_expanded(
+				&crate::config::parse_config("{}".to_string(), None).expect("config"),
+				&crate::resource_manager::ResourceFetcher::files_only(),
+				crate::types::agent::ListenerTarget {
+					gateway_name: "name".into(),
+					gateway_namespace: "ns".into(),
+					listener_name: None,
+					port: None,
+				},
+				crate::yaml::to_string(&result.config).expect("yaml"),
+			)
+			.await
+			.unwrap_or_else(|error| panic!("generated {name} models must load: {error}"));
+		}
 	}
 
 	#[test]
