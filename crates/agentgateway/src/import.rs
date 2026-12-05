@@ -429,6 +429,31 @@ impl ConfigImporter for LiteLlmImporter {
 		}
 
 		let mut plan = ImportPlan::default();
+		let aws_credentials = config
+			.credential_list
+			.iter()
+			.filter(|entry| {
+				// A shared STS endpoint does not change the identity; LiteLLM treats null as unset.
+				LITELLM_AWS_AUTH_PARAMS.iter().any(|(key, _)| {
+					*key != "aws_sts_endpoint"
+						&& entry
+							.pointer(&format!("/credential_values/{key}"))
+							.is_some_and(|value| !value.is_null())
+				})
+			})
+			.filter_map(|entry| Some(entry.get("credential_name")?.as_str()?.to_string()))
+			.collect::<HashSet<_>>();
+		// LiteLLM falls back to these variables for every Bedrock deployment that leaves the parameter unset.
+		let aws_environment = LITELLM_AWS_AUTH_PARAMS[3..]
+			.iter()
+			.map(|(key, _)| key.to_ascii_uppercase())
+			.chain(["AWS_BEARER_TOKEN_BEDROCK".to_string()])
+			.any(|key| {
+				config
+					.environment_variables
+					.get(&key)
+					.is_some_and(|value| !value.is_null())
+			});
 		let mut credentials = LiteLlmCredentials::parse(config.credential_list, &mut plan.findings);
 		let use_rpm_weights = match config.router_settings.get("routing_strategy") {
 			None => true,
@@ -479,6 +504,8 @@ impl ConfigImporter for LiteLlmImporter {
 					use_rpm_weights,
 					credential,
 					environment,
+					&aws_credentials,
+					aws_environment,
 					&mut plan.findings,
 				)
 			else {
@@ -1560,6 +1587,8 @@ fn import_litellm_model(
 	use_rpm_weights: bool,
 	credential: Option<&LiteLlmCredential>,
 	environment: Option<&Value>,
+	aws_credentials: &HashSet<String>,
+	aws_environment: bool,
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1654,22 +1683,44 @@ fn import_litellm_model(
 	}
 	let has_api_key = params.contains_key("api_key")
 		|| credential.is_some_and(|credential| credential.params.contains_key("apiKey"));
+	if provider != "azure"
+		&& let Some(credential) = credential
+	{
+		report_unmapped_fields(
+			findings,
+			&format!("{}.credential_values", credential.source_path),
+			&credential.azure_auth,
+			ImportStatus::Manual,
+			"LiteLLM credential value requires manual review and was not emitted",
+		);
+	}
 	let auth = match provider {
 		"azure" => {
 			take_litellm_azure_auth(&mut params, credential, has_api_key, source_path, findings).ok()?
 		},
-		_ => {
-			if let Some(credential) = credential {
-				report_unmapped_fields(
-					findings,
-					&format!("{}.credential_values", credential.source_path),
-					&credential.azure_auth,
-					ImportStatus::Manual,
-					"LiteLLM credential value requires manual review and was not emitted",
-				);
-			}
-			None
+		// The credential's AWS values are not mapped, so the model would sign with the ambient identity.
+		"bedrock"
+			if credential_name
+				.as_ref()
+				.is_some_and(|name| aws_credentials.contains(name)) =>
+		{
+			findings.push(ImportFinding {
+				source_path: format!("{source_path}.litellm_params.litellm_credential_name"),
+				status: ImportStatus::Manual,
+				message: "AWS credential values in LiteLLM credential_list are not mapped; the model was not emitted".to_string(),
+			});
+			return None;
 		},
+		"bedrock" if aws_environment => {
+			findings.push(ImportFinding {
+				source_path: source_path.to_string(),
+				status: ImportStatus::Manual,
+				message: "LiteLLM environment_variables set AWS credential fallbacks that are not mapped; the model was not emitted".to_string(),
+			});
+			return None;
+		},
+		"bedrock" => take_litellm_bedrock_auth(&mut params, source_path, findings).ok()?,
+		_ => None,
 	};
 
 	let mut output_params = Map::new();
@@ -2295,6 +2346,135 @@ fn map_azure_resource(
 		message: format!("Mapped Azure endpoint to azureResourceName {name:?}"),
 	});
 	true
+}
+
+/// LiteLLM Bedrock credential parameters and the AWS `auth` field each maps to; empty when
+/// agentgateway has no equivalent.
+const LITELLM_AWS_AUTH_PARAMS: [(&str, &str); 10] = [
+	("aws_access_key_id", "accessKeyId"),
+	("aws_secret_access_key", "secretAccessKey"),
+	("aws_session_token", "sessionToken"),
+	("aws_role_name", "roleArn"),
+	("aws_session_name", "sessionName"),
+	("aws_external_id", "externalId"),
+	("aws_profile_name", ""),
+	("aws_web_identity_token", ""),
+	("aws_sts_endpoint", ""),
+	("aws_session_tags", ""),
+];
+
+/// Maps LiteLLM Bedrock credential parameters to the model's AWS `auth`. Returns `Err` when the
+/// deployment signs with an identity agentgateway cannot represent, so it must not be emitted.
+fn take_litellm_bedrock_auth(
+	source: &mut Map<String, Value>,
+	source_path: &str,
+	findings: &mut Vec<ImportFinding>,
+) -> Result<Option<Value>, ()> {
+	let mut report = |key: &str, status, message: &str| {
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.litellm_params.{key}"),
+			status,
+			message: message.to_string(),
+		});
+	};
+	let values = LITELLM_AWS_AUTH_PARAMS
+		.into_iter()
+		.filter_map(|(key, target)| {
+			// LiteLLM treats null as unset; it stays in `source` and is reported as unmapped.
+			source.get(key).filter(|value| !value.is_null())?;
+			let value = normalize_environment_references(source.remove(key)?);
+			Some((key, (target, value)))
+		})
+		.collect::<IndexMap<_, _>>();
+	let api_key = source.get("api_key").and_then(Value::as_str);
+	if api_key.is_some_and(|key| !key.is_empty()) {
+		for key in values.keys() {
+			report(
+				key,
+				ImportStatus::Manual,
+				"LiteLLM authenticates with api_key and ignores this AWS parameter; it was not emitted",
+			);
+		}
+		return Ok(None);
+	}
+	let has = |key: &str| values.contains_key(key);
+	let role = has("aws_role_name");
+	let session_token = has("aws_session_token");
+	let static_keys = has("aws_access_key_id") && has("aws_secret_access_key");
+	let any_static = LITELLM_AWS_AUTH_PARAMS[..3].iter().any(|(key, _)| has(key));
+	let external_id = values
+		.get("aws_external_id")
+		.and_then(|(_, id)| id.as_str());
+	let non_string = |(target, value): &(&str, Value)| !target.is_empty() && !value.is_string();
+	let reason = if values.values().any(non_string) {
+		Some("LiteLLM AWS credential parameters must be strings")
+	} else if has("aws_profile_name") && !role {
+		Some("agentgateway cannot select a named AWS profile for a model")
+	} else if has("aws_web_identity_token") {
+		Some("agentgateway cannot exchange a configured web identity token")
+	} else if role && any_static {
+		Some("agentgateway cannot assume a role from explicit AWS credentials")
+	} else if role && has("aws_session_tags") {
+		Some(
+			"AWS session tags are not mapped automatically; add the role and its tags to assumeRole by hand",
+		)
+	} else if any_static && !static_keys {
+		Some("LiteLLM AWS credentials are incomplete and may resolve from the process environment")
+	} else if role && external_id.is_some_and(|id| id.starts_with('$')) {
+		Some(
+			"LiteLLM AWS external ID is an environment reference, which cannot be validated at import time",
+		)
+	} else if role
+		&& external_id.is_some_and(|id| crate::http::auth::aws::validate_external_id(id).is_err())
+	{
+		Some("LiteLLM AWS external ID is not a value agentgateway accepts")
+	} else {
+		None
+	};
+	if let Some(reason) = reason {
+		let message = format!("{reason}; the model was not emitted");
+		for key in values.keys() {
+			report(key, ImportStatus::Manual, &message);
+		}
+		return Err(());
+	}
+
+	let mut auth = Map::new();
+	for (key, (target, value)) in values {
+		if target.is_empty() || (!role && matches!(key, "aws_session_name" | "aws_external_id")) {
+			let message = match key {
+				"aws_profile_name" => {
+					"LiteLLM ignores the AWS profile when a role is set; it was not emitted"
+				},
+				_ => {
+					"agentgateway has no equivalent for this LiteLLM AWS parameter here; it was not emitted"
+				},
+			};
+			report(key, ImportStatus::Manual, message);
+			continue;
+		}
+		let (status, note) = match key {
+			"aws_role_name" => (
+				ImportStatus::Approximate,
+				"; LiteLLM skips AssumeRole when it already runs as this role",
+			),
+			"aws_access_key_id" | "aws_secret_access_key" if !session_token => (
+				ImportStatus::Approximate,
+				"; LiteLLM also sends AWS_SESSION_TOKEN from its environment when it is set",
+			),
+			_ => (ImportStatus::Exact, ""),
+		};
+		report(
+			key,
+			status,
+			&format!("Mapped to AWS backend auth {target}{note}"),
+		);
+		auth.insert(target.to_string(), value);
+	}
+	if role {
+		auth = Map::from_iter([("assumeRole".to_string(), Value::Object(auth))]);
+	}
+	Ok((!auth.is_empty()).then(|| json!({"aws": auth})))
 }
 
 fn take_litellm_extra_headers(
@@ -3111,6 +3291,21 @@ mod tests {
 	#[test]
 	fn reports_invalid_or_ambiguous_upstream_headers() {
 		assert_litellm_golden("invalid-upstream-headers");
+	}
+
+	#[test]
+	fn imports_bedrock_static_and_assumed_role_credentials() {
+		assert_litellm_golden("bedrock-credentials");
+	}
+
+	#[test]
+	fn does_not_emit_bedrock_models_with_unrepresentable_credentials() {
+		assert_litellm_golden("bedrock-unrepresentable-credentials");
+	}
+
+	#[test]
+	fn does_not_emit_bedrock_models_with_environment_credential_fallbacks() {
+		assert_litellm_golden("bedrock-environment-credentials");
 	}
 
 	#[test]
