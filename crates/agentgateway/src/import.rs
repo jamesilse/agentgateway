@@ -436,6 +436,13 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(_) => false,
 		};
 		let mut deployments = Vec::new();
+		// A literal value in the file replaces the process environment, so only that one is known here.
+		let environment = config
+			.environment_variables
+			.get("LITELLM_ENVIRONMENT")
+			.filter(|environment| {
+				!matches!(environment, Value::String(reference) if reference.starts_with("os.environ/"))
+			});
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -471,6 +478,7 @@ impl ConfigImporter for LiteLlmImporter {
 					&source_path,
 					use_rpm_weights,
 					credential,
+					environment,
 					&mut plan.findings,
 				)
 			else {
@@ -1551,6 +1559,7 @@ fn import_litellm_model(
 	source_path: &str,
 	use_rpm_weights: bool,
 	credential: Option<&LiteLlmCredential>,
+	environment: Option<&Value>,
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1564,7 +1573,7 @@ fn import_litellm_model(
 		model_info,
 		other,
 	} = model;
-	let loaded = import_litellm_model_info(&model_info, source_path, findings);
+	let loaded = import_litellm_model_info(&model_info, source_path, environment, findings);
 	report_unmapped_fields(
 		findings,
 		source_path,
@@ -1813,11 +1822,25 @@ fn litellm_model_id(id: &Value) -> Option<String> {
 	}
 }
 
+/// Returns the `supported_environments` list, or `None` when LiteLLM rejects it.
+fn litellm_supported_environments(value: &Value) -> Option<&Vec<Value>> {
+	value.as_array().filter(|supported| {
+		!supported.is_empty()
+			&& supported.iter().all(|entry| {
+				matches!(
+					entry.as_str(),
+					Some("development" | "staging" | "production")
+				)
+			})
+	})
+}
+
 /// Reports every `model_info` field except a usable id, which the caller reports once it knows
 /// which deployments are emitted. Returns `false` when LiteLLM would not load the deployment.
 fn import_litellm_model_info(
 	model_info: &Map<String, Value>,
 	source_path: &str,
+	environment: Option<&Value>,
 	findings: &mut Vec<ImportFinding>,
 ) -> bool {
 	let mut loaded = true;
@@ -1844,6 +1867,39 @@ fn import_litellm_model_info(
 				"LiteLLM model access groups were not converted; no authorization was emitted, so access to this model is not limited to those groups"
 					.to_string(),
 			),
+			"supported_environments" if !value.is_null() => {
+				match (litellm_supported_environments(value), environment) {
+					(None, _) => {
+						loaded = false;
+						(
+							ImportStatus::Unsupported,
+							"LiteLLM supported_environments is not a list of one or more of development, staging or production; LiteLLM does not load this deployment and it was not emitted"
+								.to_string(),
+						)
+					},
+					(Some(_), None) => (
+						ImportStatus::Manual,
+						format!(
+							"LiteLLM loads this deployment only when LITELLM_ENVIRONMENT is one of {value}; this file does not set it to a literal value, so the deployment was imported for every environment"
+						),
+					),
+					(Some(supported), Some(environment)) if supported.contains(environment) => (
+						ImportStatus::Exact,
+						format!(
+							"LITELLM_ENVIRONMENT is {environment} in this file and the deployment supports it"
+						),
+					),
+					(Some(_), Some(environment)) => {
+						loaded = false;
+						(
+							ImportStatus::Exact,
+							format!(
+								"LITELLM_ENVIRONMENT is {environment} in this file, which is not one of the deployment's supported environments; LiteLLM does not load this deployment and it was not emitted"
+							),
+						)
+					},
+				}
+			},
 			_ => (
 				ImportStatus::Manual,
 				"LiteLLM model metadata requires manual review and was not emitted".to_string(),
@@ -3582,6 +3638,63 @@ router_settings:
 	#[test]
 	fn imports_litellm_deployment_ids_and_reports_access_groups() {
 		assert_litellm_golden("model-info");
+	}
+
+	#[test]
+	fn skips_litellm_deployments_inactive_for_the_configured_environment() {
+		assert_litellm_golden("model-info-environments");
+	}
+
+	#[test]
+	fn imports_litellm_supported_environments_without_a_fixed_environment() {
+		assert_litellm_golden("model-info-environments-unpinned");
+	}
+
+	#[test]
+	fn keeps_litellm_deployment_ids_shared_only_with_inactive_deployments() {
+		assert_litellm_golden("model-info-environments-shared-id");
+	}
+
+	#[test]
+	fn supported_environments_follow_only_a_fixed_litellm_environment() {
+		for (environment_variables, status, models) in [
+			("", ImportStatus::Manual, 2),
+			(
+				"environment_variables: { LITELLM_ENVIRONMENT: prod }",
+				ImportStatus::Exact,
+				1,
+			),
+			(
+				"environment_variables: { LITELLM_ENVIRONMENT: true }",
+				ImportStatus::Exact,
+				1,
+			),
+		] {
+			let result = import_config(
+				"litellm",
+				&format!(
+					r#"
+model_list:
+- model_name: gated
+  litellm_params:
+    model: openai/gpt-4o
+  model_info:
+    supported_environments: [production]
+- model_name: open
+  litellm_params:
+    model: openai/gpt-4o-mini
+{environment_variables}
+"#
+				),
+			)
+			.expect("import litellm config");
+
+			assert_eq!(
+				find_status(&result, "model_list[0].model_info.supported_environments"),
+				status
+			);
+			assert_eq!(imported_models(&result).len(), models);
+		}
 	}
 
 	#[test]
