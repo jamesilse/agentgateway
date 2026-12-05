@@ -145,3 +145,8 @@ model_list:
   litellm_params:
     model: azure/gpt-4o
     litellm_credential_name: foundry-dated
+- model_name: shadowed-api-base
+  litellm_params:
+    model: azure/gpt-4o
+    api_base: https://east.openai.azure.com
+    litellm_credential_name: azure-alias

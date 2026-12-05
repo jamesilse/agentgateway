@@ -304,6 +304,9 @@ findings:
   - sourcePath: "credential_list[5].credential_values.api_base"
     status: manual
     message: "LiteLLM endpoint for \"azure/gpt-4o\" cannot be derived from api_base as an agentgateway Azure resource; the model was not emitted"
+  - sourcePath: "model_list[27].litellm_params.api_base"
+    status: manual
+    message: "LiteLLM endpoint for \"azure/gpt-4o\" cannot be derived from api_base as an agentgateway Azure resource; the model was not emitted"
   - sourcePath: "credential_list[1]"
     status: manual
     message: "LiteLLM credential \"azure-no-base\" is not referenced by an imported model and was not emitted"

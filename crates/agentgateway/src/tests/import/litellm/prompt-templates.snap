@@ -19,12 +19,12 @@ config:
         provider: ollama
         params:
           model: llama2
-          baseUrl: "http://127.0.0.1:11434"
+          baseUrl: "http://127.0.0.1:11434/v1"
       - name: registered
         provider: ollama
         params:
           model: codellama
-          baseUrl: "http://127.0.0.1:11434"
+          baseUrl: "http://127.0.0.1:11434/v1"
       - name: counted
         provider: openAI
         params:
@@ -58,9 +58,21 @@ findings:
   - sourcePath: "model_list[0]"
     status: exact
     message: Imported model deployment for templated
+  - sourcePath: "model_list[0].litellm_params.api_base"
+    status: approximate
+    message: "LiteLLM calls Ollama's native API under api_base, but agentgateway uses Ollama's OpenAI-compatible API, so /v1 was appended to baseUrl"
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: manual
+    message: "No api_key is set, so LiteLLM sends no Authorization header unless OLLAMA_API_KEY is set; agentgateway forwards the client's Authorization header upstream unless params.apiKey is set"
   - sourcePath: "model_list[1]"
     status: exact
     message: Imported model deployment for registered
+  - sourcePath: "model_list[1].litellm_params.api_base"
+    status: approximate
+    message: "LiteLLM calls Ollama's native API under api_base, but agentgateway uses Ollama's OpenAI-compatible API, so /v1 was appended to baseUrl"
+  - sourcePath: "model_list[1].litellm_params.api_key"
+    status: manual
+    message: "No api_key is set, so LiteLLM sends no Authorization header unless OLLAMA_API_KEY is set; agentgateway forwards the client's Authorization header upstream unless params.apiKey is set"
   - sourcePath: "model_list[2].model_info.custom_tokenizer"
     status: unsupported
     message: LiteLLM custom tokenizers are not supported and this setting was not emitted; agentgateway estimates input tokens with a built-in tokenizer and does not load Hugging Face tokenizers. Review anything that depends on LiteLLM token counts for this model

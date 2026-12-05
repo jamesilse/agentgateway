@@ -581,6 +581,12 @@ impl ConfigImporter for LiteLlmImporter {
 							.iter()
 							.find(|provider| &provider.name == name)
 					});
+				// LiteLLM reads a credential's base_url in preference to the model's api_base.
+				let shadowed = base_key == "api_base"
+					&& imported.params.contains_key("baseUrl")
+					&& credential.is_some_and(|credential| {
+						credential.base_key == "base_url" && credential.params.contains_key("baseUrl")
+					});
 				let mapped = map_azure_endpoint(
 					&mut params,
 					&model_id,
@@ -590,7 +596,7 @@ impl ConfigImporter for LiteLlmImporter {
 				);
 				// A provider already emitted for the credential has had its key moved to backend auth.
 				map_azure_api_key(&mut params, &mut None, &key_path, &mut Vec::new());
-				if !mapped || shared.is_some_and(|provider| provider.params != params) {
+				if shadowed || !mapped || shared.is_some_and(|provider| provider.params != params) {
 					plan
 						.findings
 						.retain(|finding| finding.source_path != source_path);
@@ -4410,6 +4416,7 @@ litellm_settings:
 			"azure_ai/*",
 			"shared-missing",
 			"mixed-azure",
+			"shadowed-api-base",
 		] {
 			assert!(!emitted(name), "{name} must not be emitted");
 		}
