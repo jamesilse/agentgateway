@@ -1,0 +1,13 @@
+upstreams:
+  primary: {}
+requests:
+- body:
+    model: gpt-4o-mini
+    messages:
+    - role: user
+      content: hi
+  expect:
+    status: 200
+    upstream: primary
+    upstreamBody:
+      model: gpt-4o-mini
