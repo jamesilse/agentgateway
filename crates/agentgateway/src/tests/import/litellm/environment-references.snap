@@ -27,6 +27,12 @@ config:
           stop:
             - $STOP_SEQUENCE
 findings:
+  - sourcePath: "model_list[0].litellm_params.temperature"
+    status: approximate
+    message: "Mapped to a request default; LiteLLM sends the environment value as a string, while agentgateway substitutes it into the configuration where it takes its YAML type"
+  - sourcePath: "model_list[0].litellm_params.stop"
+    status: approximate
+    message: Mapped to a request default with agentgateway environment references; LiteLLM does not resolve os.environ/ references inside a list and sends them as written
   - sourcePath: "model_list[0]"
     status: exact
     message: Imported model deployment for chat

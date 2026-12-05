@@ -418,6 +418,10 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let router_defaults = litellm_router_defaults(
+			config.router_settings.get("default_litellm_params"),
+			&mut plan.findings,
+		);
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -430,6 +434,7 @@ impl ConfigImporter for LiteLlmImporter {
 					model,
 					&source_path,
 					use_rpm_weights,
+					&router_defaults,
 					&mut plan.findings,
 				)
 			else {
@@ -572,6 +577,7 @@ impl ConfigImporter for LiteLlmImporter {
 				| "routing_strategy"
 				| "model_group_alias"
 				| "default_fallbacks"
+				| "default_litellm_params"
 				| "allowed_fails"
 				| "allowed_fails_policy"
 				| "cooldown_time"
@@ -660,10 +666,21 @@ impl ConfigImporter for LiteLlmImporter {
 				report_litellm_database(&mut plan.findings, &format!("litellm_settings.{setting}"));
 				continue;
 			}
+			let (status, message) = match setting.as_str() {
+				"drop_params" => (ImportStatus::Manual, LITELLM_DROP_PARAMS_GUIDANCE),
+				"modify_params" => (
+					ImportStatus::Manual,
+					"LiteLLM modify_params lets LiteLLM rewrite requests to satisfy provider constraints; agentgateway has no equivalent setting and it was not emitted",
+				),
+				_ => (
+					ImportStatus::Unsupported,
+					"No automatic mapping is available",
+				),
+			};
 			plan.findings.push(ImportFinding {
 				source_path: format!("litellm_settings.{setting}"),
-				status: ImportStatus::Unsupported,
-				message: "No automatic mapping is available".to_string(),
+				status,
+				message: message.to_string(),
 			});
 		}
 		report_unmapped_fields(
@@ -1312,6 +1329,7 @@ fn import_litellm_model(
 	model: LiteLlmModel,
 	source_path: &str,
 	use_rpm_weights: bool,
+	router_defaults: &Map<String, Value>,
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1500,18 +1518,43 @@ fn import_litellm_model(
 		});
 	}
 	let mut defaults = Map::new();
-	for key in [
-		"temperature",
-		"max_tokens",
-		"max_completion_tokens",
-		"top_p",
-		"frequency_penalty",
-		"presence_penalty",
-		"seed",
-		"stop",
-	] {
-		if let Some(value) = params.remove(key) {
-			defaults.insert(key.to_string(), normalize_environment_references(value));
+	for key in LITELLM_REQUEST_DEFAULTS {
+		let param_path = format!("{source_path}.litellm_params.{key}");
+		let value = match (router_defaults.get(key), params.remove(key)) {
+			(Some(router_default), deployment_default) => {
+				if deployment_default.is_some() {
+					findings.push(ImportFinding {
+						source_path: param_path,
+						status: ImportStatus::Manual,
+						message: format!(
+							"Shadowed by router_settings.default_litellm_params.{key}, which LiteLLM applies ahead of deployment values; the deployment value was not emitted"
+						),
+					});
+				}
+				Some(router_default.clone()).filter(|value| !value.is_null())
+			},
+			(None, Some(value)) => {
+				let (status, message, value) = litellm_request_default(key, value);
+				findings.push(ImportFinding {
+					source_path: param_path,
+					status,
+					message: message.to_string(),
+				});
+				value
+			},
+			(None, None) => None,
+		};
+		if let Some(value) = value {
+			defaults.insert(key.to_string(), value);
+		}
+	}
+	for key in ["drop_params", "additional_drop_params"] {
+		if params.remove(key).is_some() {
+			findings.push(ImportFinding {
+				source_path: format!("{source_path}.litellm_params.{key}"),
+				status: ImportStatus::Manual,
+				message: LITELLM_DROP_PARAMS_GUIDANCE.to_string(),
+			});
 		}
 	}
 	report_unmapped_fields(
@@ -1541,6 +1584,131 @@ fn import_litellm_model(
 		credential_name,
 		model_upstream_headers,
 	))
+}
+
+/// LiteLLM request parameters emitted as `llm.models[].defaults`. Both gateways apply them only
+/// when the client request omits the field.
+const LITELLM_REQUEST_DEFAULTS: [&str; 8] = [
+	"temperature",
+	"max_tokens",
+	"max_completion_tokens",
+	"top_p",
+	"frequency_penalty",
+	"presence_penalty",
+	"seed",
+	"stop",
+];
+
+const LITELLM_DROP_PARAMS_GUIDANCE: &str = "LiteLLM parameter dropping has no agentgateway equivalent and was not emitted; agentgateway does not check request parameters, including emitted defaults, against what the upstream model supports";
+
+/// Classifies one LiteLLM request default and returns the value to emit, if any.
+fn litellm_request_default(key: &str, value: Value) -> (ImportStatus, &'static str, Option<Value>) {
+	let is_env = |value: &Value| {
+		value
+			.as_str()
+			.is_some_and(|value| value.starts_with("os.environ/"))
+	};
+	// agentgateway expands `$` in configuration, so such text cannot be emitted literally.
+	let is_text = |value: &Value| value.as_str().is_some_and(|value| !value.contains('$'));
+	let list = value.as_array().map(Vec::as_slice).unwrap_or_default();
+	let valid = is_env(&value)
+		|| match key {
+			"max_tokens" | "max_completion_tokens" => value
+				.as_u64()
+				.is_some_and(|value| u32::try_from(value).is_ok()),
+			"seed" => value.as_i64().is_some(),
+			"stop" => is_text(&value) || (value.is_array() && list.iter().all(is_text)),
+			_ => value.is_number(),
+		};
+	let (status, message, emit) = if value.is_null() {
+		(
+			ImportStatus::Exact,
+			"A null LiteLLM request default sets nothing and was not emitted",
+			false,
+		)
+	} else if !valid {
+		(
+			ImportStatus::Manual,
+			"LiteLLM forwards this request default as written, but agentgateway would reject or alter it; it was not emitted",
+			false,
+		)
+	} else if is_env(&value) {
+		(
+			ImportStatus::Approximate,
+			"Mapped to a request default; LiteLLM sends the environment value as a string, while agentgateway substitutes it into the configuration where it takes its YAML type",
+			true,
+		)
+	} else if list.iter().any(is_env) {
+		(
+			ImportStatus::Approximate,
+			"Mapped to a request default with agentgateway environment references; LiteLLM does not resolve os.environ/ references inside a list and sends them as written",
+			true,
+		)
+	} else if matches!(key, "temperature" | "top_p") {
+		(ImportStatus::Exact, "Mapped to a request default", true)
+	} else {
+		(
+			ImportStatus::Approximate,
+			"Mapped to a request default; agentgateway also adds it to request bodies on endpoints where LiteLLM leaves it out, such as /v1/responses",
+			true,
+		)
+	};
+	let value = emit.then(|| normalize_environment_references(value));
+	(status, message, value)
+}
+
+/// Resolves `router_settings.default_litellm_params`, which LiteLLM (observed on 1.112.2) applies to
+/// every deployment ahead of the deployment's own value. A key maps to null when it shadows without
+/// being emitted.
+fn litellm_router_defaults(
+	value: Option<&Value>,
+	findings: &mut Vec<ImportFinding>,
+) -> Map<String, Value> {
+	let source_path = "router_settings.default_litellm_params";
+	let mut defaults = Map::new();
+	let Some(value) = value else {
+		return defaults;
+	};
+	let Some(params) = value.as_object().filter(|params| !params.is_empty()) else {
+		let (status, message) = if value.is_null() || value.is_object() {
+			(
+				ImportStatus::Exact,
+				"An empty default_litellm_params sets nothing",
+			)
+		} else {
+			(
+				ImportStatus::Manual,
+				"default_litellm_params must be a mapping and was not applied",
+			)
+		};
+		findings.push(ImportFinding {
+			source_path: source_path.to_string(),
+			status,
+			message: message.to_string(),
+		});
+		return defaults;
+	};
+	for (key, value) in params {
+		let (status, message) = if LITELLM_REQUEST_DEFAULTS.contains(&key.as_str()) {
+			let (status, message, emitted) = litellm_request_default(key, value.clone());
+			// A null router value sets nothing, so the deployment's own value still applies.
+			if !value.is_null() {
+				defaults.insert(key.clone(), emitted.unwrap_or(Value::Null));
+			}
+			(status, message)
+		} else {
+			(
+				ImportStatus::Manual,
+				"LiteLLM parameter requires manual review and was not emitted",
+			)
+		};
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.{key}"),
+			status,
+			message: message.to_string(),
+		});
+	}
+	defaults
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -2835,6 +3003,98 @@ router_settings:
 	#[test]
 	fn counts_unimported_fallback_targets_against_depth() {
 		assert_litellm_golden("default-fallbacks-unimported-depth");
+	}
+
+	#[test]
+	fn reports_litellm_request_defaults() {
+		assert_litellm_golden("request-defaults");
+	}
+
+	#[test]
+	fn applies_litellm_router_default_params_ahead_of_deployment_values() {
+		assert_litellm_golden("router-default-params");
+	}
+
+	#[test]
+	fn treats_empty_litellm_router_default_params_as_no_op() {
+		assert_litellm_golden("router-default-params-empty");
+
+		for (value, status) in [
+			("null", ImportStatus::Exact),
+			("abc", ImportStatus::Manual),
+			("[]", ImportStatus::Manual),
+		] {
+			let result = import_config(
+				"litellm",
+				&format!(
+					r#"
+model_list:
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o
+    temperature: 0.2
+router_settings:
+  default_litellm_params: {value}
+"#
+				),
+			)
+			.expect("import litellm config");
+
+			assert_eq!(
+				imported_models(&result)[0]["defaults"],
+				json!({"temperature": 0.2})
+			);
+			assert_eq!(
+				find_status(&result, "router_settings.default_litellm_params"),
+				status,
+				"{value}"
+			);
+		}
+	}
+
+	#[test]
+	fn withholds_request_defaults_agentgateway_would_reject() {
+		let result = import_config(
+			"litellm",
+			r#"
+model_list:
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o
+    temperature: 0.2
+    max_tokens: "50"
+    stop: [END]
+router_settings:
+  default_litellm_params:
+    temperature: 0.4
+"#,
+		)
+		.expect("import litellm config");
+
+		assert_eq!(
+			imported_models(&result)[0]["defaults"],
+			json!({"temperature": 0.4, "stop": ["END"]})
+		);
+		for (source_path, status) in [
+			(
+				"model_list[0].litellm_params.temperature",
+				ImportStatus::Manual,
+			),
+			(
+				"model_list[0].litellm_params.max_tokens",
+				ImportStatus::Manual,
+			),
+			(
+				"model_list[0].litellm_params.stop",
+				ImportStatus::Approximate,
+			),
+			(
+				"router_settings.default_litellm_params.temperature",
+				ImportStatus::Exact,
+			),
+		] {
+			assert_eq!(find_status(&result, source_path), status, "{source_path}");
+		}
 	}
 
 	#[test]
