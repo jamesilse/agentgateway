@@ -418,6 +418,12 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let global_openai_key = ["api_key", "openai_key"].into_iter().find(|key| {
+			config
+				.litellm_settings
+				.get(*key)
+				.is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+		});
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -435,6 +441,9 @@ impl ConfigImporter for LiteLlmImporter {
 			else {
 				continue;
 			};
+			// LiteLLM ignores api_version on OpenAI endpoints, so it must not count as a credential override.
+			let ignored_api_version = matches!(&imported.provider, ImportedModelProvider::Inline(provider) if provider == "openAI")
+				&& imported.params.remove("azureApiVersion").is_some();
 			if let Some(credential_name) = credential_name {
 				credentials.apply(
 					self.source(),
@@ -445,6 +454,13 @@ impl ConfigImporter for LiteLlmImporter {
 					&mut plan,
 				);
 			}
+			apply_litellm_endpoint_params(
+				&source_path,
+				global_openai_key,
+				ignored_api_version,
+				&mut imported,
+				&mut plan,
+			);
 			plan
 				.routes
 				.entry(public_name)
@@ -1364,7 +1380,22 @@ fn import_litellm_model(
 			None
 		},
 	};
-	let (provider_prefix, upstream_model) = split_provider(&model_id);
+	let custom_provider = params
+		.get("custom_llm_provider")
+		.and_then(Value::as_str)
+		.filter(|provider| !provider.is_empty())
+		.map(str::to_string);
+	let (provider_prefix, upstream_model) = match &custom_provider {
+		// LiteLLM keeps the whole model name unless it starts with the named provider.
+		Some(provider) => (
+			provider.as_str(),
+			model_id
+				.strip_prefix(provider.as_str())
+				.and_then(|model| model.strip_prefix('/'))
+				.unwrap_or(&model_id),
+		),
+		None => split_provider(&model_id),
+	};
 	for (path, pattern, configured_pattern) in [
 		(
 			format!("{source_path}.model_name"),
@@ -1389,8 +1420,13 @@ fn import_litellm_model(
 		}
 	}
 	let Some(provider) = map_provider(provider_prefix) else {
+		let field = if custom_provider.is_some() {
+			"custom_llm_provider"
+		} else {
+			"model"
+		};
 		findings.push(ImportFinding {
-			source_path: format!("{source_path}.litellm_params.model"),
+			source_path: format!("{source_path}.litellm_params.{field}"),
 			status: ImportStatus::Unsupported,
 			message: format!("LiteLLM provider {provider_prefix:?} is not supported by this importer"),
 		});
@@ -1413,6 +1449,14 @@ fn import_litellm_model(
 		output_params.insert("model".to_string(), json!(upstream_model));
 	}
 	move_litellm_provider_params(&mut params, &mut output_params);
+	if custom_provider.is_some() {
+		params.remove("custom_llm_provider");
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.litellm_params.custom_llm_provider"),
+			status: ImportStatus::Exact,
+			message: format!("Used custom_llm_provider to select the {provider} provider"),
+		});
+	}
 	let organization = take_litellm_organization(
 		&mut params,
 		&format!("{source_path}.litellm_params.organization"),
@@ -1541,6 +1585,92 @@ fn import_litellm_model(
 		credential_name,
 		model_upstream_headers,
 	))
+}
+
+/// Aligns endpoint parameters with what LiteLLM sends upstream, once credentials are applied.
+/// LiteLLM never forwards the caller's key, while agentgateway forwards the client's
+/// Authorization header when a model has no `apiKey`.
+fn apply_litellm_endpoint_params(
+	source_path: &str,
+	global_key: Option<&str>,
+	ignored_api_version: bool,
+	model: &mut ImportedModel,
+	plan: &mut ImportPlan,
+) {
+	let (provider, params) = match &model.provider {
+		ImportedModelProvider::Inline(provider) => (provider.clone(), &mut model.params),
+		ImportedModelProvider::Reference(name) => {
+			let Some(provider) = plan.providers.iter_mut().find(|p| p.name == *name) else {
+				return;
+			};
+			(provider.provider.clone(), &mut provider.params)
+		},
+	};
+	let mut findings = Vec::new();
+	if provider == "openAI" && (params.remove("azureApiVersion").is_some() || ignored_api_version) {
+		findings.push((
+			"api_version",
+			ImportStatus::Exact,
+			"LiteLLM does not send api_version to OpenAI endpoints and it was not emitted".to_string(),
+		));
+	}
+	if provider == "ollama"
+		&& let Some(Value::String(base_url)) = params.get_mut("baseUrl")
+	{
+		let base = base_url.trim_end_matches('/').to_string();
+		if base.starts_with('$') {
+			findings.push((
+				"api_base",
+				ImportStatus::Manual,
+				"LiteLLM calls Ollama's native API under api_base, but agentgateway uses Ollama's OpenAI-compatible API; make sure the referenced URL ends in /v1".to_string(),
+			));
+		} else if !base.ends_with("/v1") {
+			*base_url = format!("{base}/v1");
+			findings.push((
+				"api_base",
+				ImportStatus::Approximate,
+				"LiteLLM calls Ollama's native API under api_base, but agentgateway uses Ollama's OpenAI-compatible API, so /v1 was appended to baseUrl".to_string(),
+			));
+		}
+	}
+	// LiteLLM treats an empty or null api_key as unset.
+	let has_key = params
+		.get("apiKey")
+		.is_some_and(|key| !key.is_null() && key.as_str() != Some(""));
+	if !has_key && matches!(provider.as_str(), "openAI" | "ollama") {
+		params.remove("apiKey");
+		findings.push(match (provider.as_str(), global_key) {
+			("ollama", _) => (
+				"api_key",
+				ImportStatus::Manual,
+				"No api_key is set, so LiteLLM sends no Authorization header unless OLLAMA_API_KEY is set; agentgateway forwards the client's Authorization header upstream unless params.apiKey is set".to_string(),
+			),
+			(_, Some(setting)) => (
+				"api_key",
+				ImportStatus::Manual,
+				format!(
+					"No api_key is set, so LiteLLM uses litellm_settings.{setting}; set params.apiKey manually, otherwise agentgateway forwards the client's Authorization header upstream"
+				),
+			),
+			(_, None) => {
+				params.insert("apiKey".to_string(), json!("$OPENAI_API_KEY"));
+				(
+					"api_key",
+					ImportStatus::Approximate,
+					"No api_key is set, so LiteLLM uses the OPENAI_API_KEY environment variable; apiKey was set to $OPENAI_API_KEY, which agentgateway requires at startup".to_string(),
+				)
+			},
+		});
+	}
+	plan.findings.extend(
+		findings
+			.into_iter()
+			.map(|(field, status, message)| ImportFinding {
+				source_path: format!("{source_path}.litellm_params.{field}"),
+				status,
+				message,
+			}),
+	);
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -2835,6 +2965,82 @@ router_settings:
 	#[test]
 	fn counts_unimported_fallback_targets_against_depth() {
 		assert_litellm_golden("default-fallbacks-unimported-depth");
+	}
+
+	#[test]
+	fn imports_unauthenticated_openai_compatible_endpoints() {
+		assert_litellm_golden("openai-unauthenticated");
+	}
+
+	#[test]
+	fn does_not_assume_environment_key_when_litellm_sets_a_global_openai_key() {
+		assert_litellm_golden("openai-global-key");
+	}
+
+	#[test]
+	fn resolves_missing_openai_api_key_from_environment() {
+		for api_key in ["", "    api_key: \"\"\n", "    api_key: null\n"] {
+			let result = import_config(
+				"litellm",
+				&format!(
+					r#"
+model_list:
+- model_name: local
+  litellm_params:
+    model: openai/local
+    api_base: http://127.0.0.1:8000/v1
+{api_key}"#
+				),
+			)
+			.expect("import litellm config");
+
+			assert_eq!(
+				imported_models(&result)[0]["params"]["apiKey"],
+				json!("$OPENAI_API_KEY"),
+				"api_key {api_key:?}"
+			);
+			assert_eq!(
+				find_status(&result, "model_list[0].litellm_params.api_key"),
+				ImportStatus::Approximate
+			);
+		}
+	}
+
+	#[test]
+	fn ignored_openai_api_version_does_not_override_credential() {
+		let result = import_config(
+			"litellm",
+			r#"
+credential_list:
+- credential_name: shared
+  credential_values:
+    api_key: os.environ/OPENAI_API_KEY
+    api_base: http://127.0.0.1:8000/v1
+model_list:
+- model_name: local
+  litellm_params:
+    model: openai/local
+    litellm_credential_name: shared
+    api_version: "2024-02-01"
+"#,
+		)
+		.expect("import litellm config");
+
+		assert_eq!(
+			imported_models(&result)[0]["provider"]["reference"],
+			json!("imported/litellm/shared")
+		);
+		assert_eq!(
+			find_status(
+				&result,
+				"model_list[0].litellm_params.litellm_credential_name"
+			),
+			ImportStatus::Exact
+		);
+		assert_eq!(
+			find_status(&result, "model_list[0].litellm_params.api_version"),
+			ImportStatus::Exact
+		);
 	}
 
 	#[test]

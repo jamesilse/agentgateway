@@ -249,3 +249,6 @@ findings:
   - sourcePath: "model_list[11].litellm_params.litellm_credential_name"
     status: manual
     message: "LiteLLM credential \"ollama-org-only\" contains no supported provider values and was not applied"
+  - sourcePath: "model_list[11].litellm_params.api_key"
+    status: manual
+    message: "No api_key is set, so LiteLLM sends no Authorization header unless OLLAMA_API_KEY is set; agentgateway forwards the client's Authorization header upstream unless params.apiKey is set"
