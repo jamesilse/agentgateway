@@ -1,0 +1,41 @@
+model_list:
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id: chat-primary
+    access_groups:
+    - beta-models
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id: 42
+    base_model: gpt-4o-mini
+- model_name: embed
+  litellm_params:
+    model: openai/text-embedding-3-small
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id:
+    - not-a-scalar
+- model_name: plain
+  litellm_params:
+    model: openai/gpt-4o
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id: ""
+- model_name: shared
+  litellm_params:
+    model: openai/gpt-4.1
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id: same-id
+- model_name: shared
+  litellm_params:
+    model: openai/gpt-4.1-mini
+    api_key: os.environ/OPENAI_API_KEY
+  model_info:
+    id: same-id

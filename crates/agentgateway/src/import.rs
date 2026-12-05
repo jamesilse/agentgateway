@@ -49,6 +49,8 @@ pub enum ImportedModelProvider {
 
 #[derive(Debug)]
 pub struct ImportedModel {
+	/// Stable identity of the source deployment, emitted as the model `id`.
+	pub id: Option<String>,
 	pub name: String,
 	pub provider: ImportedModelProvider,
 	pub params: Map<String, Value>,
@@ -185,6 +187,9 @@ fn emit(source: &str, plan: ImportPlan, options: &ImportOptions) -> anyhow::Resu
 		.map(|model| {
 			let direct_name = direct_model_names.get(&model.name);
 			let mut value = Map::new();
+			if let Some(id) = &model.id {
+				value.insert("id".to_string(), json!(id));
+			}
 			value.insert(
 				"name".to_string(),
 				json!(direct_name.unwrap_or(&model.name)),
@@ -418,6 +423,13 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let mut model_ids = HashSet::new();
+		let duplicate_model_ids = config
+			.model_list
+			.iter()
+			.filter_map(|model| model.model_info.get("id").and_then(litellm_model_id))
+			.filter(|id| !model_ids.insert(id.clone()))
+			.collect::<HashSet<_>>();
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -430,6 +442,7 @@ impl ConfigImporter for LiteLlmImporter {
 					model,
 					&source_path,
 					use_rpm_weights,
+					&duplicate_model_ids,
 					&mut plan.findings,
 				)
 			else {
@@ -1312,6 +1325,7 @@ fn import_litellm_model(
 	model: LiteLlmModel,
 	source_path: &str,
 	use_rpm_weights: bool,
+	duplicate_model_ids: &HashSet<String>,
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1325,13 +1339,7 @@ fn import_litellm_model(
 		model_info,
 		other,
 	} = model;
-	report_unmapped_fields(
-		findings,
-		&format!("{source_path}.model_info"),
-		&model_info,
-		ImportStatus::Manual,
-		"LiteLLM model metadata requires manual review and was not emitted",
-	);
+	let id = import_litellm_model_info(&model_info, source_path, duplicate_model_ids, findings);
 	report_unmapped_fields(
 		findings,
 		source_path,
@@ -1339,6 +1347,7 @@ fn import_litellm_model(
 		ImportStatus::Unsupported,
 		"Unrecognized LiteLLM model field was not emitted",
 	);
+	let id = id?;
 	let model_id = match params.remove("model") {
 		Some(Value::String(model)) => model,
 		Some(_) => {
@@ -1529,6 +1538,7 @@ fn import_litellm_model(
 	Some((
 		public_name,
 		ImportedModel {
+			id,
 			name,
 			provider: ImportedModelProvider::Inline(provider.to_string()),
 			params: output_params,
@@ -1541,6 +1551,75 @@ fn import_litellm_model(
 		credential_name,
 		model_upstream_headers,
 	))
+}
+
+fn litellm_model_id(id: &Value) -> Option<String> {
+	match id {
+		Value::String(id) if !id.is_empty() => Some(id.clone()),
+		// LiteLLM converts integer ids to strings.
+		Value::Number(id) if !id.is_f64() => Some(id.to_string()),
+		_ => None,
+	}
+}
+
+/// Reports every `model_info` field and returns the deployment id to emit, or `None` when LiteLLM
+/// would not load the deployment.
+fn import_litellm_model_info(
+	model_info: &Map<String, Value>,
+	source_path: &str,
+	duplicate_model_ids: &HashSet<String>,
+	findings: &mut Vec<ImportFinding>,
+) -> Option<Option<String>> {
+	let mut model_id = None;
+	let mut loaded = true;
+	for (key, value) in model_info {
+		let (status, message) = match key.as_str() {
+			"id" => match litellm_model_id(value) {
+				Some(id) if duplicate_model_ids.contains(&id) => (
+					ImportStatus::Manual,
+					format!(
+						"LiteLLM deployment id {id:?} is shared by more than one deployment and was not emitted"
+					),
+				),
+				Some(id) => {
+					model_id = Some(id);
+					(
+						ImportStatus::Approximate,
+						"LiteLLM deployment id maps to the agentgateway model id; requests addressed to the deployment id and the x-litellm-model-id response header are not preserved"
+							.to_string(),
+					)
+				},
+				None if value.is_array() || value.is_object() || value.is_f64() => {
+					loaded = false;
+					(
+						ImportStatus::Unsupported,
+						"LiteLLM deployment id must be a string or an integer; LiteLLM does not load this deployment and it was not emitted"
+							.to_string(),
+					)
+				},
+				None => (
+					ImportStatus::Manual,
+					"LiteLLM deployment id cannot be used as an agentgateway model id and was not emitted"
+						.to_string(),
+				),
+			},
+			"access_groups" => (
+				ImportStatus::Manual,
+				"LiteLLM model access groups were not converted; no authorization was emitted, so access to this model is not limited to those groups"
+					.to_string(),
+			),
+			_ => (
+				ImportStatus::Manual,
+				"LiteLLM model metadata requires manual review and was not emitted".to_string(),
+			),
+		};
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.model_info.{key}"),
+			status,
+			message,
+		});
+	}
+	loaded.then_some(model_id)
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -2790,6 +2869,11 @@ router_settings:
 				ImportStatus::Manual
 			);
 		}
+	}
+
+	#[test]
+	fn imports_litellm_deployment_ids_and_reports_access_groups() {
+		assert_litellm_golden("model-info");
 	}
 
 	#[test]
