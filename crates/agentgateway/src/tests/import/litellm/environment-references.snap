@@ -21,13 +21,18 @@ config:
           model: gpt-4o
           baseUrl: $AZURE_API_BASE
           azureApiVersion: $AZURE_API_VERSION
-          apiKey: $AZURE_API_KEY
           azureResourceName: unused
           azureResourceType: openAI
         defaults:
           temperature: $DEFAULT_TEMPERATURE
           stop:
             - $STOP_SEQUENCE
+        auth:
+          key:
+            value: $AZURE_API_KEY
+            location:
+              header:
+                name: api-key
 findings:
   - sourcePath: "model_list[0]"
     status: exact
@@ -35,3 +40,6 @@ findings:
   - sourcePath: "model_list[0].litellm_params.api_base"
     status: approximate
     message: "Kept api_base as baseUrl with a placeholder azureResourceName, which agentgateway ignores while baseUrl is set; the upstream URL matches LiteLLM only when api_base is an Azure OpenAI endpoint without a deployment path"
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: approximate
+    message: "Mapped api_key to backend auth in the api-key header, where LiteLLM sends it for dated Azure API versions"

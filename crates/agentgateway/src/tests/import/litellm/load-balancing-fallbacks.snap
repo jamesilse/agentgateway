@@ -20,12 +20,17 @@ config:
         provider: azure
         params:
           model: gpt-4o-east
-          apiKey: $AZURE_EAST_KEY
           azureApiVersion: 2025-01-01
           azureResourceName: east
           azureResourceType: openAI
         defaults:
           temperature: 0.2
+        auth:
+          key:
+            value: $AZURE_EAST_KEY
+            location:
+              header:
+                name: api-key
       - name: imported/litellm/fast/2
         visibility: internal
         provider: openAI
@@ -75,6 +80,9 @@ findings:
   - sourcePath: "model_list[0].litellm_params.api_base"
     status: exact
     message: "Mapped Azure endpoint to azureResourceName \"east\""
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: exact
+    message: "Mapped api_key to backend auth in the api-key header, where LiteLLM sends it for dated Azure API versions"
   - sourcePath: "model_list[1].litellm_params.rpm"
     status: approximate
     message: Used RPM as the relative weight for generated weighted routes

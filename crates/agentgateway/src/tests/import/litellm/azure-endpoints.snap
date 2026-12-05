@@ -165,8 +165,8 @@ findings:
     status: exact
     message: "Imported supported values from LiteLLM credential \"azure-no-base\""
   - sourcePath: "model_list[12].litellm_params.litellm_credential_name"
-    status: exact
-    message: "Mapped LiteLLM credential \"azure-no-base\" to reusable agentgateway provider \"imported/litellm/azure-no-base\""
+    status: manual
+    message: "Mapped LiteLLM credential \"azure-no-base\" to reusable agentgateway provider \"imported/litellm/azure-no-base\", but the model was not emitted"
   - sourcePath: "model_list[12].litellm_params.api_base"
     status: manual
     message: "LiteLLM endpoint for \"azure/gpt-4o\" cannot be derived from api_base as an agentgateway Azure resource; the model was not emitted"
