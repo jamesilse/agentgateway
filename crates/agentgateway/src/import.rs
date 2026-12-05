@@ -49,6 +49,8 @@ pub enum ImportedModelProvider {
 
 #[derive(Debug)]
 pub struct ImportedModel {
+	/// Stable identity of the source deployment, emitted as the model `id`.
+	pub id: Option<String>,
 	pub name: String,
 	pub provider: ImportedModelProvider,
 	pub params: Map<String, Value>,
@@ -185,6 +187,9 @@ fn emit(source: &str, plan: ImportPlan, options: &ImportOptions) -> anyhow::Resu
 		.map(|model| {
 			let direct_name = direct_model_names.get(&model.name);
 			let mut value = Map::new();
+			if let Some(id) = &model.id {
+				value.insert("id".to_string(), json!(id));
+			}
 			value.insert(
 				"name".to_string(),
 				json!(direct_name.unwrap_or(&model.name)),
@@ -418,12 +423,15 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let mut deployments = Vec::new();
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
 			let deployment = counts.entry(model.model_name.clone()).or_default();
 			*deployment += 1;
 			let internal_name = imported_model_name(self.source(), &model.model_name, *deployment);
+			let id = model.model_info.get("id").and_then(litellm_model_id);
+			let id_finding = plan.findings.len();
 			let Some((public_name, mut imported, credential_name, model_upstream_headers)) =
 				import_litellm_model(
 					internal_name.clone(),
@@ -433,8 +441,21 @@ impl ConfigImporter for LiteLlmImporter {
 					&mut plan.findings,
 				)
 			else {
+				if id.is_some() {
+					plan.findings.insert(
+						id_finding,
+						ImportFinding {
+							source_path: format!("{source_path}.model_info.id"),
+							status: ImportStatus::Manual,
+							message:
+								"LiteLLM deployment id was not emitted because its deployment was not emitted"
+									.to_string(),
+						},
+					);
+				}
 				continue;
 			};
+			imported.id = id;
 			if let Some(credential_name) = credential_name {
 				credentials.apply(
 					self.source(),
@@ -445,6 +466,7 @@ impl ConfigImporter for LiteLlmImporter {
 					&mut plan,
 				);
 			}
+			deployments.push((id_finding, source_path, public_name.clone()));
 			plan
 				.routes
 				.entry(public_name)
@@ -452,6 +474,61 @@ impl ConfigImporter for LiteLlmImporter {
 				.targets
 				.push(internal_name);
 			plan.models.push(imported);
+		}
+		// agentgateway keys a model by its id, else its name, and a backend by `<id>` or `<name>:<index>`.
+		let conflicts = plan
+			.models
+			.iter()
+			.enumerate()
+			.map(|(index, model)| {
+				model.id.as_ref().is_some_and(|id| {
+					let name = id
+						.rsplit_once(':')
+						.filter(|(_, index)| index.parse::<usize>().is_ok())
+						.map_or(id.as_str(), |(name, _)| name);
+					plan.models.iter().zip(&deployments).enumerate().any(
+						|(other, (other_model, (_, _, public_name)))| {
+							other != index
+								&& (other_model.id.as_ref() == Some(id)
+									|| [other_model.name.as_str(), public_name.as_str()]
+										.iter()
+										.any(|other_name| *other_name == id || *other_name == name))
+						},
+					)
+				})
+			})
+			.collect::<Vec<_>>();
+		for ((model, conflict), (id_finding, source_path, _)) in
+			plan.models.iter_mut().zip(conflicts).zip(deployments).rev()
+		{
+			let Some(id) = &model.id else {
+				continue;
+			};
+			let (status, message) = if conflict {
+				(
+					ImportStatus::Manual,
+					format!(
+						"LiteLLM deployment id {id:?} conflicts with the id or name of another imported model and was not emitted"
+					),
+				)
+			} else {
+				(
+					ImportStatus::Approximate,
+					"LiteLLM deployment id maps to the agentgateway model id; requests addressed to the deployment id and the x-litellm-model-id response header are not preserved"
+						.to_string(),
+				)
+			};
+			if conflict {
+				model.id = None;
+			}
+			plan.findings.insert(
+				id_finding,
+				ImportFinding {
+					source_path: format!("{source_path}.model_info.id"),
+					status,
+					message,
+				},
+			);
 		}
 		credentials.report_unused(&mut plan.findings);
 
@@ -1325,13 +1402,7 @@ fn import_litellm_model(
 		model_info,
 		other,
 	} = model;
-	report_unmapped_fields(
-		findings,
-		&format!("{source_path}.model_info"),
-		&model_info,
-		ImportStatus::Manual,
-		"LiteLLM model metadata requires manual review and was not emitted",
-	);
+	let loaded = import_litellm_model_info(&model_info, source_path, findings);
 	report_unmapped_fields(
 		findings,
 		source_path,
@@ -1339,6 +1410,9 @@ fn import_litellm_model(
 		ImportStatus::Unsupported,
 		"Unrecognized LiteLLM model field was not emitted",
 	);
+	if !loaded {
+		return None;
+	}
 	let model_id = match params.remove("model") {
 		Some(Value::String(model)) => model,
 		Some(_) => {
@@ -1529,6 +1603,7 @@ fn import_litellm_model(
 	Some((
 		public_name,
 		ImportedModel {
+			id: None,
 			name,
 			provider: ImportedModelProvider::Inline(provider.to_string()),
 			params: output_params,
@@ -1541,6 +1616,64 @@ fn import_litellm_model(
 		credential_name,
 		model_upstream_headers,
 	))
+}
+
+fn litellm_model_id(id: &Value) -> Option<String> {
+	match id {
+		// LiteLLM resolves `os.environ/` references and agentgateway expands `$` in its config.
+		Value::String(id) if !id.is_empty() && !id.starts_with("os.environ/") && !id.contains('$') => {
+			Some(id.clone())
+		},
+		// LiteLLM converts integer and boolean ids to strings.
+		Value::Number(id) if !id.is_f64() => Some(id.to_string()),
+		Value::Bool(id) => Some(if *id { "True" } else { "False" }.to_string()),
+		_ => None,
+	}
+}
+
+/// Reports every `model_info` field except a usable id, which the caller reports once it knows
+/// which deployments are emitted. Returns `false` when LiteLLM would not load the deployment.
+fn import_litellm_model_info(
+	model_info: &Map<String, Value>,
+	source_path: &str,
+	findings: &mut Vec<ImportFinding>,
+) -> bool {
+	let mut loaded = true;
+	for (key, value) in model_info {
+		let (status, message) = match key.as_str() {
+			"id" => match litellm_model_id(value) {
+				Some(_) => continue,
+				None if value.is_array() || value.is_object() || value.is_f64() => {
+					loaded = false;
+					(
+						ImportStatus::Unsupported,
+						"LiteLLM deployment id must be a string or an integer; LiteLLM does not load this deployment and it was not emitted"
+							.to_string(),
+					)
+				},
+				None => (
+					ImportStatus::Manual,
+					"LiteLLM deployment id cannot be used as an agentgateway model id and was not emitted"
+						.to_string(),
+				),
+			},
+			"access_groups" => (
+				ImportStatus::Manual,
+				"LiteLLM model access groups were not converted; no authorization was emitted, so access to this model is not limited to those groups"
+					.to_string(),
+			),
+			_ => (
+				ImportStatus::Manual,
+				"LiteLLM model metadata requires manual review and was not emitted".to_string(),
+			),
+		};
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.model_info.{key}"),
+			status,
+			message,
+		});
+	}
+	loaded
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -2790,6 +2923,11 @@ router_settings:
 				ImportStatus::Manual
 			);
 		}
+	}
+
+	#[test]
+	fn imports_litellm_deployment_ids_and_reports_access_groups() {
+		assert_litellm_golden("model-info");
 	}
 
 	#[test]
