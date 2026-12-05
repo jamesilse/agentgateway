@@ -625,6 +625,21 @@ impl ConfigImporter for LiteLlmImporter {
 					});
 				},
 			}
+			if setting == "default_litellm_params"
+				&& let Some(defaults) = value.as_object()
+			{
+				for key in PROMPT_TEMPLATE_KEYS {
+					if let Some(value) = defaults.get(key) {
+						report_litellm_cache_value(
+							&mut plan.findings,
+							&format!("{source_path}.{key}"),
+							value,
+							ImportStatus::Unsupported,
+							PROMPT_TEMPLATE_GUIDANCE,
+						);
+					}
+				}
+			}
 		}
 		for (section, values) in [
 			("general_settings", &config.general_settings),
@@ -660,6 +675,24 @@ impl ConfigImporter for LiteLlmImporter {
 				report_litellm_database(&mut plan.findings, &format!("litellm_settings.{setting}"));
 				continue;
 			}
+			if setting == "custom_prompt_dict" {
+				report_litellm_cache_value(
+					&mut plan.findings,
+					"litellm_settings.custom_prompt_dict",
+					value,
+					ImportStatus::Unsupported,
+					PROMPT_TEMPLATE_GUIDANCE,
+				);
+				continue;
+			}
+			if setting == "disable_hf_tokenizer_download" {
+				plan.findings.push(ImportFinding {
+					source_path: format!("litellm_settings.{setting}"),
+					status: ImportStatus::Manual,
+					message: "LiteLLM tokenizer download setting was not emitted; agentgateway estimates input tokens with a built-in tokenizer and does not download Hugging Face tokenizers. Review anything that depends on LiteLLM token counts".to_string(),
+				});
+				continue;
+			}
 			plan.findings.push(ImportFinding {
 				source_path: format!("litellm_settings.{setting}"),
 				status: ImportStatus::Unsupported,
@@ -676,6 +709,16 @@ impl ConfigImporter for LiteLlmImporter {
 		Ok(plan)
 	}
 }
+
+const PROMPT_TEMPLATE_KEYS: [&str; 5] = [
+	"initial_prompt_value",
+	"roles",
+	"final_prompt_value",
+	"bos_token",
+	"eos_token",
+];
+
+const PROMPT_TEMPLATE_GUIDANCE: &str = "LiteLLM custom prompt templates are not supported and this setting was not emitted; agentgateway forwards chat messages without rendering them into a prompt string. Configure the chat template on the upstream model server for any model that relied on it";
 
 fn report_litellm_response_cache(
 	findings: &mut Vec<ImportFinding>,
@@ -775,13 +818,13 @@ fn report_litellm_cache_value(
 	match value {
 		Value::Object(values) => {
 			for (key, value) in values {
-				report_litellm_cache_value(
-					findings,
-					&format!("{source_path}.{key}"),
-					value,
-					status,
-					message,
-				);
+				// Model names such as `llama3.1` would otherwise read as extra path segments.
+				let path = if key.contains(['.', '[']) {
+					format!("{source_path}[{key:?}]")
+				} else {
+					format!("{source_path}.{key}")
+				};
+				report_litellm_cache_value(findings, &path, value, status, message);
 			}
 		},
 		Value::Array(values) => {
@@ -1322,9 +1365,18 @@ fn import_litellm_model(
 	let LiteLlmModel {
 		model_name: public_name,
 		litellm_params: mut params,
-		model_info,
+		mut model_info,
 		other,
 	} = model;
+	if let Some(tokenizer) = model_info.remove("custom_tokenizer") {
+		report_litellm_cache_value(
+			findings,
+			&format!("{source_path}.model_info.custom_tokenizer"),
+			&tokenizer,
+			ImportStatus::Unsupported,
+			"LiteLLM custom tokenizers are not supported and this setting was not emitted; agentgateway estimates input tokens with a built-in tokenizer and does not load Hugging Face tokenizers. Review anything that depends on LiteLLM token counts for this model",
+		);
+	}
 	report_unmapped_fields(
 		findings,
 		&format!("{source_path}.model_info"),
@@ -1339,6 +1391,17 @@ fn import_litellm_model(
 		ImportStatus::Unsupported,
 		"Unrecognized LiteLLM model field was not emitted",
 	);
+	for key in PROMPT_TEMPLATE_KEYS {
+		if let Some(value) = params.remove(key) {
+			report_litellm_cache_value(
+				findings,
+				&format!("{source_path}.litellm_params.{key}"),
+				&value,
+				ImportStatus::Unsupported,
+				PROMPT_TEMPLATE_GUIDANCE,
+			);
+		}
+	}
 	let model_id = match params.remove("model") {
 		Some(Value::String(model)) => model,
 		Some(_) => {
@@ -2400,6 +2463,11 @@ mod tests {
 	#[test]
 	fn reports_litellm_cache_settings_without_reusing_them() {
 		assert_litellm_golden("cache-settings");
+	}
+
+	#[test]
+	fn reports_litellm_prompt_templates_and_tokenizers_without_emitting_them() {
+		assert_litellm_golden("prompt-templates");
 	}
 
 	#[test]
