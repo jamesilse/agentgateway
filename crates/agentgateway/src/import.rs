@@ -1599,9 +1599,17 @@ fn import_litellm_model(
 	let LiteLlmModel {
 		model_name: public_name,
 		litellm_params: mut params,
-		model_info,
+		mut model_info,
 		other,
 	} = model;
+	if let Some(mode) = model_info.remove("mode") {
+		// Resolved here so a deployment that is not emitted below still gets a mode finding.
+		let provider = params
+			.get("model")
+			.map_or(Some(public_name.as_str()), Value::as_str)
+			.and_then(|model| map_provider(split_provider(model).0));
+		report_litellm_mode(findings, source_path, &mode, provider);
+	}
 	let loaded = import_litellm_model_info(&model_info, source_path, environment, findings);
 	report_unmapped_fields(
 		findings,
@@ -1963,6 +1971,84 @@ fn import_litellm_model_info(
 		});
 	}
 	loaded
+}
+
+/// Reports whether agentgateway serves the operation named by LiteLLM `model_info.mode` for the
+/// deployment's provider. LiteLLM does not restrict endpoints by mode, so the model is emitted either way.
+fn report_litellm_mode(
+	findings: &mut Vec<ImportFinding>,
+	source_path: &str,
+	mode: &Value,
+	provider: Option<&str>,
+) {
+	let (status, message) = match (mode.as_str(), provider) {
+		(None, _) => (
+			ImportStatus::Unsupported,
+			"LiteLLM mode must be a string and was not evaluated".to_string(),
+		),
+		(Some(mode), None) => (
+			ImportStatus::Manual,
+			format!("LiteLLM mode {mode:?} was not evaluated because the deployment was not emitted"),
+		),
+		(Some("chat"), Some("perplexity")) => (
+			ImportStatus::Unsupported,
+			"agentgateway serves provider perplexity only on /v1/responses; LiteLLM chat mode requests to /v1/chat/completions will fail"
+				.to_string(),
+		),
+		(Some("chat"), Some(_)) => (
+			ImportStatus::Exact,
+			"LiteLLM chat mode needs no agentgateway setting".to_string(),
+		),
+		(Some("responses"), Some(_)) => (
+			ImportStatus::Manual,
+			"LiteLLM responses mode sends chat requests to the upstream Responses API; agentgateway does not pin this per model, so clients must call /v1/responses where the provider serves it"
+				.to_string(),
+		),
+		(Some(mode @ ("embedding" | "rerank")), Some(provider)) => {
+			let path = if mode == "embedding" { "/v1/embeddings" } else { "/v1/rerank" };
+			// Exact only where a LiteLLM proxy and agentgateway were observed sending the same upstream request.
+			match (mode, provider) {
+				("embedding", "openAI" | "mistral" | "openrouter" | "togetherai" | "fireworks" | "nebius")
+				| ("rerank", "cohere" | "togetherai" | "fireworks") => (
+					ImportStatus::Exact,
+					format!("agentgateway serves LiteLLM {mode} mode for provider {provider} on {path}"),
+				),
+				("embedding", "azure" | "gemini" | "bedrock" | "vertex" | "cohere" | "ollama" | "deepinfra")
+				| ("rerank", "openAI" | "azure" | "bedrock" | "vertex" | "openrouter") => (
+					ImportStatus::Approximate,
+					format!(
+						"agentgateway serves LiteLLM {mode} mode for provider {provider} on {path}; the upstream request can differ from LiteLLM's"
+					),
+				),
+				_ => (
+					ImportStatus::Unsupported,
+					format!(
+						"agentgateway does not serve {path} for provider {provider}; LiteLLM {mode} mode requests to this model will fail"
+					),
+				),
+			}
+		},
+		(
+			Some(
+				mode @ ("completion" | "image_generation" | "audio_transcription" | "audio_speech" | "ocr"),
+			),
+			Some(_),
+		) => (
+			ImportStatus::Manual,
+			format!(
+				"agentgateway forwards LiteLLM {mode} mode requests unmodified, without translation or guardrails; confirm the provider accepts them in OpenAI format"
+			),
+		),
+		(Some(mode), Some(_)) => (
+			ImportStatus::Unsupported,
+			format!("LiteLLM mode {mode:?} has no agentgateway model-serving endpoint"),
+		),
+	};
+	findings.push(ImportFinding {
+		source_path: format!("{source_path}.model_info.mode"),
+		status,
+		message,
+	});
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -3241,6 +3327,11 @@ mod tests {
 	#[test]
 	fn imports_litellm_model_group_aliases() {
 		assert_litellm_golden("model-group-alias");
+	}
+
+	#[test]
+	fn reports_litellm_model_modes_against_served_endpoints() {
+		assert_litellm_golden("model-modes");
 	}
 
 	#[test]
