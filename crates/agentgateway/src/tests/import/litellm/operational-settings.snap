@@ -1,0 +1,67 @@
+---
+source: crates/agentgateway/src/import.rs
+description: src/tests/import/litellm/operational-settings.yaml
+---
+source: litellm
+config:
+  config:
+    database:
+      url: "sqlite://data.db"
+  gateways:
+    default:
+      port: 4000
+  ui:
+    gateways: default
+  llm:
+    gateways: default
+    models:
+      - name: chat
+        provider: openAI
+        params:
+          model: gpt-4o
+findings:
+  - sourcePath: "model_list[0]"
+    status: exact
+    message: Imported model deployment for chat
+  - sourcePath: general_settings.database_connection_pool_limit
+    status: manual
+    message: LiteLLM database pool size was not reused because the generated config uses a new agentgateway SQLite database; set config.database.maxConnections if you configure PostgreSQL manually
+  - sourcePath: general_settings.database_connection_timeout
+    status: unsupported
+    message: "LiteLLM database connection tuning was not emitted; agentgateway's config.database accepts only url and maxConnections"
+  - sourcePath: general_settings.max_in_flight_requests_per_worker
+    status: manual
+    message: "LiteLLM per-worker admission control was not emitted; review llm.policies.concurrencyLimit or frontendPolicies.http.maxConcurrentRequests, which reject requests over the limit instead of queueing them"
+  - sourcePath: general_settings.max_queued_requests_per_worker
+    status: manual
+    message: "LiteLLM per-worker admission control was not emitted; review llm.policies.concurrencyLimit or frontendPolicies.http.maxConcurrentRequests, which reject requests over the limit instead of queueing them"
+  - sourcePath: general_settings.admission_queue_timeout_seconds
+    status: manual
+    message: "LiteLLM per-worker admission control was not emitted; review llm.policies.concurrencyLimit or frontendPolicies.http.maxConcurrentRequests, which reject requests over the limit instead of queueing them"
+  - sourcePath: general_settings.ui_access_mode
+    status: manual
+    message: LiteLLM admin UI access mode was not preserved; the generated config attaches the agentgateway UI to the default gateway without an access policy. Add ui.policies or remove ui
+  - sourcePath: general_settings.store_model_in_db
+    status: manual
+    message: LiteLLM database-stored configuration settings were not emitted; models and other objects LiteLLM loads from its database when store_model_in_db is enabled are not in this file and were not imported
+  - sourcePath: general_settings.proxy_config_reload_interval_seconds
+    status: manual
+    message: LiteLLM database-stored configuration settings were not emitted; models and other objects LiteLLM loads from its database when store_model_in_db is enabled are not in this file and were not imported
+  - sourcePath: general_settings.infer_model_from_keys
+    status: manual
+    message: Requires manual review and was not emitted
+  - sourcePath: environment_variables.PORT
+    status: manual
+    message: "LiteLLM takes this server start-up option from the command line or process environment before it applies environment_variables, so this entry does not configure the LiteLLM server; it was not emitted. Set gateways.default.port, gateways.default.bindAddress, and gateways.default.tls to match how LiteLLM is started"
+  - sourcePath: environment_variables.NUM_WORKERS
+    status: manual
+    message: "LiteLLM takes this server start-up option from the command line or process environment before it applies environment_variables, so this entry does not configure the LiteLLM server; agentgateway runs as one process. Review config.workerThreads"
+  - sourcePath: environment_variables.KEEPALIVE_TIMEOUT
+    status: manual
+    message: "LiteLLM takes this server start-up option from the command line or process environment before it applies environment_variables, so this entry does not configure the LiteLLM server; review frontendPolicies.http.http1IdleTimeout"
+  - sourcePath: environment_variables.MAX_REQUESTS_BEFORE_RESTART
+    status: unsupported
+    message: "LiteLLM takes this server start-up option from the command line or process environment before it applies environment_variables, so this entry does not configure the LiteLLM server; agentgateway has no worker processes to recycle or health check"
+  - sourcePath: environment_variables.LOG_LEVEL
+    status: manual
+    message: Requires manual review and was not emitted
