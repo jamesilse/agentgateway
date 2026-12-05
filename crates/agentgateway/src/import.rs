@@ -660,6 +660,24 @@ impl ConfigImporter for LiteLlmImporter {
 				report_litellm_database(&mut plan.findings, &format!("litellm_settings.{setting}"));
 				continue;
 			}
+			if setting == "custom_prompt_dict" {
+				report_litellm_cache_value(
+					&mut plan.findings,
+					"litellm_settings.custom_prompt_dict",
+					value,
+					ImportStatus::Unsupported,
+					PROMPT_TEMPLATE_GUIDANCE,
+				);
+				continue;
+			}
+			if setting == "disable_hf_tokenizer_download" {
+				plan.findings.push(ImportFinding {
+					source_path: format!("litellm_settings.{setting}"),
+					status: ImportStatus::Manual,
+					message: "LiteLLM tokenizer download setting was not emitted; agentgateway estimates input tokens with a built-in tokenizer and does not download Hugging Face tokenizers. Review anything that depends on LiteLLM token counts".to_string(),
+				});
+				continue;
+			}
 			plan.findings.push(ImportFinding {
 				source_path: format!("litellm_settings.{setting}"),
 				status: ImportStatus::Unsupported,
@@ -676,6 +694,8 @@ impl ConfigImporter for LiteLlmImporter {
 		Ok(plan)
 	}
 }
+
+const PROMPT_TEMPLATE_GUIDANCE: &str = "LiteLLM custom prompt templates are not supported and this setting was not emitted; agentgateway forwards chat messages without rendering them into a prompt string. Configure the chat template on the upstream model server for any model that relied on it";
 
 fn report_litellm_response_cache(
 	findings: &mut Vec<ImportFinding>,
@@ -1322,9 +1342,18 @@ fn import_litellm_model(
 	let LiteLlmModel {
 		model_name: public_name,
 		litellm_params: mut params,
-		model_info,
+		mut model_info,
 		other,
 	} = model;
+	if let Some(tokenizer) = model_info.remove("custom_tokenizer") {
+		report_litellm_cache_value(
+			findings,
+			&format!("{source_path}.model_info.custom_tokenizer"),
+			&tokenizer,
+			ImportStatus::Unsupported,
+			"LiteLLM custom tokenizers are not supported and this setting was not emitted; agentgateway estimates input tokens with a built-in tokenizer and does not load Hugging Face tokenizers. Review anything that depends on LiteLLM token counts for this model",
+		);
+	}
 	report_unmapped_fields(
 		findings,
 		&format!("{source_path}.model_info"),
@@ -1339,6 +1368,23 @@ fn import_litellm_model(
 		ImportStatus::Unsupported,
 		"Unrecognized LiteLLM model field was not emitted",
 	);
+	for key in [
+		"initial_prompt_value",
+		"roles",
+		"final_prompt_value",
+		"bos_token",
+		"eos_token",
+	] {
+		if let Some(value) = params.remove(key) {
+			report_litellm_cache_value(
+				findings,
+				&format!("{source_path}.litellm_params.{key}"),
+				&value,
+				ImportStatus::Unsupported,
+				PROMPT_TEMPLATE_GUIDANCE,
+			);
+		}
+	}
 	let model_id = match params.remove("model") {
 		Some(Value::String(model)) => model,
 		Some(_) => {
@@ -2400,6 +2446,11 @@ mod tests {
 	#[test]
 	fn reports_litellm_cache_settings_without_reusing_them() {
 		assert_litellm_golden("cache-settings");
+	}
+
+	#[test]
+	fn reports_litellm_prompt_templates_and_tokenizers_without_emitting_them() {
+		assert_litellm_golden("prompt-templates");
 	}
 
 	#[test]
