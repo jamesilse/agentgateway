@@ -21,13 +21,18 @@ config:
           model: gpt-4o
           baseUrl: $AZURE_API_BASE
           azureApiVersion: $AZURE_API_VERSION
-          apiKey: $AZURE_API_KEY
           azureResourceName: unused
           azureResourceType: openAI
         defaults:
           temperature: $DEFAULT_TEMPERATURE
           stop:
             - $STOP_SEQUENCE
+        auth:
+          key:
+            value: $AZURE_API_KEY
+            location:
+              header:
+                name: api-key
 findings:
   - sourcePath: "model_list[0]"
     status: exact
@@ -38,3 +43,6 @@ findings:
   - sourcePath: "model_list[0].litellm_params.api_version"
     status: manual
     message: "LiteLLM api_version is an environment reference; the upstream URL matches LiteLLM only when it resolves to a dated version, because LiteLLM sends v1, preview, latest and none to the v1 API; set azureApiVersion to v1 for those"
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: approximate
+    message: "Mapped api_key to backend auth in the api-key header, where LiteLLM sends it for dated Azure API versions"
