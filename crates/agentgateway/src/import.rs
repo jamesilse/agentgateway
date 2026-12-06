@@ -418,6 +418,25 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		let has_prefix = |model: &LiteLlmModel| match model.litellm_params.get("model") {
+			Some(Value::String(id)) => id.contains('/'),
+			Some(_) => true,
+			None => model.model_name.contains('/'),
+		};
+		let prefixed: HashSet<&str> = config
+			.model_list
+			.iter()
+			.filter(|model| has_prefix(model))
+			.map(|model| model.model_name.as_str())
+			.collect();
+		// LiteLLM ignores unprefixed wildcard deployments, so only concrete names are served by them.
+		let unprefixed_names: Vec<String> = config
+			.model_list
+			.iter()
+			.filter(|model| !has_prefix(model) && !model.model_name.contains('*'))
+			.filter(|model| !prefixed.contains(model.model_name.as_str()))
+			.map(|model| model.model_name.clone())
+			.collect();
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
@@ -430,6 +449,7 @@ impl ConfigImporter for LiteLlmImporter {
 					model,
 					&source_path,
 					use_rpm_weights,
+					&unprefixed_names,
 					&mut plan.findings,
 				)
 			else {
@@ -1312,6 +1332,7 @@ fn import_litellm_model(
 	model: LiteLlmModel,
 	source_path: &str,
 	use_rpm_weights: bool,
+	unprefixed_names: &[String],
 	findings: &mut Vec<ImportFinding>,
 ) -> Option<(
 	String,
@@ -1351,6 +1372,47 @@ fn import_litellm_model(
 		},
 		None => public_name.clone(),
 	};
+	// LiteLLM infers an unprefixed provider from its model cost map, per requested model for "*".
+	let omitted = if !model_id.contains('/') {
+		let message = if model_id == "*" {
+			"LiteLLM model \"*\" has no provider prefix; LiteLLM infers the provider for each requested model from its model cost map, which one agentgateway model cannot represent, so the model was not emitted. Add a prefixed wildcard per provider instead, such as model_name gpt-* with model openai/gpt-*".to_string()
+		} else {
+			format!(
+				"LiteLLM model {model_id:?} has no provider prefix; LiteLLM infers the provider from its model cost map and rejects unlisted names, so the model was not emitted. Add the intended provider prefix, such as openai/ or anthropic/"
+			)
+		};
+		Some((format!("{source_path}.litellm_params.model"), message))
+	} else if public_name.contains('*')
+		&& let Some(name) = unprefixed_names
+			.iter()
+			.find(|name| crate::llm::model_router::model_name_matches(&public_name, name))
+	{
+		// The unprefixed deployment was not emitted, so this wildcard would serve its name instead.
+		params.insert("model".to_string(), Value::String(model_id.clone()));
+		Some((
+			format!("{source_path}.model_name"),
+			format!(
+				"LiteLLM wildcard model {public_name:?} was not emitted because agentgateway would also route {name:?} to it, while LiteLLM serves that name from a deployment without a provider prefix; add the provider prefix to that deployment and import again"
+			),
+		))
+	} else {
+		None
+	};
+	if let Some((path, message)) = omitted {
+		findings.push(ImportFinding {
+			source_path: path,
+			status: ImportStatus::Manual,
+			message,
+		});
+		report_unmapped_fields(
+			findings,
+			&format!("{source_path}.litellm_params"),
+			&params,
+			ImportStatus::Manual,
+			"LiteLLM parameter was not emitted because its deployment was not imported",
+		);
+		return None;
+	}
 	let credential_name = match params.remove("litellm_credential_name") {
 		None => None,
 		Some(Value::String(name)) if !name.is_empty() => Some(name),
@@ -2370,6 +2432,16 @@ mod tests {
 	#[test]
 	fn reports_unsupported_provider_without_emitting_invalid_route() {
 		assert_litellm_golden("unsupported-provider");
+	}
+
+	#[test]
+	fn reports_model_without_provider_prefix_instead_of_assuming_openai() {
+		assert_litellm_golden("bare-model-id");
+	}
+
+	#[test]
+	fn omits_wildcard_that_would_serve_model_without_provider_prefix() {
+		assert_litellm_golden("bare-model-id-wildcard");
 	}
 
 	#[test]
