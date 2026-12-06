@@ -1,0 +1,64 @@
+---
+source: crates/agentgateway/src/import.rs
+description: src/tests/import/litellm/keyless-providers-router-key.yaml
+---
+source: litellm
+config:
+  config:
+    database:
+      url: "sqlite://data.db"
+  gateways:
+    default:
+      port: 4000
+  ui:
+    gateways: default
+  llm:
+    gateways: default
+    models:
+      - name: groq
+        provider: groq
+        params:
+          model: llama-3.1-8b-instant
+          apiKey: $TEAM_GROQ_KEY
+      - name: mistral
+        provider:
+          reference: imported/litellm/team
+        params:
+          model: mistral-small-latest
+      - name: gemini
+        provider: gemini
+        params:
+          model: gemini-2.0-flash
+    providers:
+      - name: imported/litellm/team
+        provider: mistral
+        params:
+          apiKey: $TEAM_MISTRAL_KEY
+findings:
+  - sourcePath: "model_list[0]"
+    status: exact
+    message: Imported model deployment for groq
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: manual
+    message: LiteLLM sends router_settings.default_litellm_params.api_key instead of this key; set params.apiKey to that key
+  - sourcePath: "model_list[1]"
+    status: exact
+    message: Imported model deployment for mistral
+  - sourcePath: "credential_list[0]"
+    status: exact
+    message: "Imported supported values from LiteLLM credential \"team\""
+  - sourcePath: "model_list[1].litellm_params.litellm_credential_name"
+    status: exact
+    message: "Mapped LiteLLM credential \"team\" to reusable agentgateway provider \"imported/litellm/team\""
+  - sourcePath: "credential_list[0].credential_values.api_key"
+    status: manual
+    message: LiteLLM sends router_settings.default_litellm_params.api_key instead of this key; set params.apiKey to that key
+  - sourcePath: "model_list[2]"
+    status: exact
+    message: Imported model deployment for gemini
+  - sourcePath: "model_list[2].litellm_params.api_key"
+    status: manual
+    message: "No api_key is set, so LiteLLM uses router_settings.default_litellm_params.api_key or reads GOOGLE_API_KEY, then GEMINI_API_KEY, then PALM_API_KEY, depending on the provider; set params.apiKey to the key LiteLLM uses"
+  - sourcePath: router_settings.default_litellm_params
+    status: manual
+    message: No automatic mapping is available; review this router setting
