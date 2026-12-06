@@ -1,0 +1,39 @@
+---
+source: crates/agentgateway/src/import.rs
+description: src/tests/import/litellm/keyless-providers-global-key.yaml
+---
+source: litellm
+config:
+  config:
+    database:
+      url: "sqlite://data.db"
+  gateways:
+    default:
+      port: 4000
+  ui:
+    gateways: default
+  llm:
+    gateways: default
+    models:
+      - name: mistral
+        provider: mistral
+        params:
+          model: mistral-small-latest
+      - name: gemini
+        provider: gemini
+        params:
+          model: gemini-2.0-flash
+          apiKey: $TEAM_GEMINI_KEY
+findings:
+  - sourcePath: "model_list[0]"
+    status: exact
+    message: Imported model deployment for mistral
+  - sourcePath: "model_list[0].litellm_params.api_key"
+    status: manual
+    message: "No api_key is set, so LiteLLM uses litellm_settings.api_key or reads MISTRAL_API_KEY, depending on the provider; set params.apiKey, because agentgateway otherwise forwards the client's Authorization header upstream"
+  - sourcePath: "model_list[1]"
+    status: exact
+    message: Imported model deployment for gemini
+  - sourcePath: litellm_settings.api_key
+    status: unsupported
+    message: No automatic mapping is available
