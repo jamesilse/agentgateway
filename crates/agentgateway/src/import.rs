@@ -1351,6 +1351,24 @@ fn import_litellm_model(
 		},
 		None => public_name.clone(),
 	};
+	// LiteLLM infers an unprefixed provider from its model cost map, per requested model for "*".
+	if !model_id.contains('/') {
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.litellm_params.model"),
+			status: ImportStatus::Manual,
+			message: format!(
+				"LiteLLM model {model_id:?} has no provider prefix; LiteLLM infers the provider from its model cost map and rejects unlisted names, so the model was not emitted. Add the intended provider prefix, such as openai/ or anthropic/"
+			),
+		});
+		report_unmapped_fields(
+			findings,
+			&format!("{source_path}.litellm_params"),
+			&params,
+			ImportStatus::Manual,
+			"LiteLLM parameter was not emitted because its deployment was not imported",
+		);
+		return None;
+	}
 	let credential_name = match params.remove("litellm_credential_name") {
 		None => None,
 		Some(Value::String(name)) if !name.is_empty() => Some(name),
@@ -2370,6 +2388,11 @@ mod tests {
 	#[test]
 	fn reports_unsupported_provider_without_emitting_invalid_route() {
 		assert_litellm_golden("unsupported-provider");
+	}
+
+	#[test]
+	fn reports_model_without_provider_prefix_instead_of_assuming_openai() {
+		assert_litellm_golden("bare-model-id");
 	}
 
 	#[test]
