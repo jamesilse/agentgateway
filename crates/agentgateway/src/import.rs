@@ -435,6 +435,32 @@ impl ConfigImporter for LiteLlmImporter {
 			else {
 				continue;
 			};
+			if let ImportedModelProvider::Inline(provider) = &imported.provider
+				&& let Some((param, field, fallback)) = required_provider_param(provider)
+			{
+				// Checked before the credential is applied, so a dropped model leaves no provider behind.
+				let credential = credential_name
+					.as_ref()
+					.filter(|name| !credentials.ambiguous.contains(*name))
+					.and_then(|name| credentials.entries.get(name));
+				let value = imported
+					.params
+					.get(param)
+					.or_else(|| credential.and_then(|credential| credential.params.get(param)));
+				if !value.is_some_and(|value| !value.is_null() && value != "") {
+					plan
+						.findings
+						.retain(|finding| finding.source_path != source_path);
+					plan.findings.push(ImportFinding {
+						source_path,
+						status: ImportStatus::Manual,
+						message: format!(
+							"LiteLLM deployment sets no {field}, which agentgateway requires for {provider} models; LiteLLM falls back to {fallback}. Set {field} on the deployment or its credential; the model was not emitted"
+						),
+					});
+					continue;
+				}
+			}
 			if let Some(credential_name) = credential_name {
 				credentials.apply(
 					self.source(),
@@ -1586,6 +1612,24 @@ fn map_provider(provider: &str) -> Option<&'static str> {
 	}
 }
 
+/// The parameter agentgateway requires for `provider`, the LiteLLM field it is imported from, and
+/// where LiteLLM looks when that field is unset.
+fn required_provider_param(provider: &str) -> Option<(&'static str, &'static str, &'static str)> {
+	match provider {
+		"vertex" => Some((
+			"vertexProject",
+			"vertex_project",
+			"litellm_settings.vertex_project, VERTEXAI_PROJECT or the project of its Google credentials",
+		)),
+		"bedrock" => Some((
+			"awsRegion",
+			"aws_region_name",
+			"the region in a model ARN, AWS_REGION_NAME, AWS_REGION, the AWS profile or us-west-2",
+		)),
+		_ => None,
+	}
+}
+
 fn move_litellm_provider_params(source: &mut Map<String, Value>, target: &mut Map<String, Value>) {
 	move_string(source, "api_base", target, "baseUrl");
 	move_string(source, "base_url", target, "baseUrl");
@@ -2420,6 +2464,31 @@ mod tests {
 	#[test]
 	fn reports_credential_conflicts_without_dropping_model_overrides() {
 		assert_litellm_golden("credential-conflicts");
+	}
+
+	#[test]
+	fn reports_vertex_and_bedrock_models_missing_required_params() {
+		assert_litellm_golden("required-provider-params");
+	}
+
+	#[tokio::test]
+	async fn imported_vertex_and_bedrock_models_pass_native_normalization() {
+		let input = fs::read_to_string(fixture_path("required-provider-params")).expect("fixture");
+		let result = import_config("litellm", &input).expect("import");
+		let yaml = crate::yaml::to_string(&result.config).expect("yaml");
+		crate::types::local::NormalizedLocalConfig::from(
+			&crate::config::parse_config("{}".to_string(), None).expect("config"),
+			&crate::resource_manager::ResourceFetcher::files_only(),
+			crate::types::agent::ListenerTarget {
+				gateway_name: "name".into(),
+				gateway_namespace: "ns".into(),
+				listener_name: None,
+				port: None,
+			},
+			&yaml,
+		)
+		.await
+		.expect("generated Vertex and Bedrock models must load");
 	}
 
 	#[test]
