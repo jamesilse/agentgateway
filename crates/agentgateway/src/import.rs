@@ -1340,6 +1340,24 @@ fn import_litellm_model(
 		"Unrecognized LiteLLM model field was not emitted",
 	);
 	let model_id = match params.remove("model") {
+		// Cannot become `$NAME` like other parameters: the resolved value also selects the provider.
+		Some(Value::String(model)) if model.starts_with("os.environ/") => {
+			findings.push(ImportFinding {
+				source_path: format!("{source_path}.litellm_params.model"),
+				status: ImportStatus::Manual,
+				message: format!(
+					"LiteLLM resolves {model:?} to the model and provider at startup, so the deployment was not emitted; replace the reference with its value and import again"
+				),
+			});
+			report_unmapped_fields(
+				findings,
+				&format!("{source_path}.litellm_params"),
+				&params,
+				ImportStatus::Manual,
+				"LiteLLM parameter was not emitted because its deployment was not imported",
+			);
+			return None;
+		},
 		Some(Value::String(model)) => model,
 		Some(_) => {
 			findings.push(ImportFinding {
@@ -2380,6 +2398,11 @@ mod tests {
 	#[test]
 	fn normalizes_environment_references_in_all_mapped_values() {
 		assert_litellm_golden("environment-references");
+	}
+
+	#[test]
+	fn reports_environment_model_reference_without_emitting_deployment() {
+		assert_litellm_golden("environment-model");
 	}
 
 	#[test]
