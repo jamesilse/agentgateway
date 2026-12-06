@@ -1,0 +1,33 @@
+model_list:
+- model_name: chat
+  litellm_params:
+    model: openai/gpt-4o
+    api_base: os.environ/CHAT_API_BASE
+    api_key: os.environ/CHAT_API_KEY
+- model_name: templated
+  litellm_params:
+    model: openai/gpt-4o-mini
+    api_base: https://llm.example.com/${TEMPLATE_PATH}
+    api_key: os.environ/CHAT_API_KEY
+- model_name: oci-chat
+  litellm_params:
+    model: oci/cohere.command-r-plus
+    api_base: https://inference.example.com
+    api_key: os.environ/OCI_API_KEY
+    oci_region: us-ashburn-1
+    tags:
+    - team-a
+- model_name: team/*/chat
+  litellm_params:
+    model: openai/gpt-4o
+    api_key: os.environ/CHAT_API_KEY
+- model_name: chat-$TENANT
+  litellm_params:
+    model: openai/gpt-$SUFFIX
+    api_key: os.environ/CHAT_API_KEY
+- model_name: split-urls
+  litellm_params:
+    model: openai/gpt-4o
+    api_base: https://api-base.example.com/v1
+    base_url: https://base-url.example.com/v1
+    api_key: os.environ/CHAT_API_KEY

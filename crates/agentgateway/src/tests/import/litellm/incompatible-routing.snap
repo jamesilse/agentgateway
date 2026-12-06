@@ -35,12 +35,24 @@ config:
               - model: imported/litellm/chat/2
                 weight: 1
 findings:
+  - sourcePath: "model_list[0].model_name"
+    status: exact
+    message: Mapped to the public agentgateway model name
+  - sourcePath: "model_list[0].litellm_params.model"
+    status: exact
+    message: "Mapped to agentgateway provider \"openAI\""
   - sourcePath: "model_list[0].litellm_params.rpm"
     status: manual
     message: RPM capacity was not converted because the routing strategy is not simple-shuffle
   - sourcePath: "model_list[0]"
     status: exact
     message: Imported model deployment for chat
+  - sourcePath: "model_list[1].model_name"
+    status: exact
+    message: Mapped to the public agentgateway model name
+  - sourcePath: "model_list[1].litellm_params.model"
+    status: exact
+    message: "Mapped to agentgateway provider \"openAI\""
   - sourcePath: "model_list[1].litellm_params.tpm"
     status: manual
     message: TPM capacity is not mapped automatically

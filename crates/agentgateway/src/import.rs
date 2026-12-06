@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -407,11 +407,14 @@ impl ConfigImporter for LiteLlmImporter {
 	fn import(&self, input: &str) -> anyhow::Result<ImportPlan> {
 		let config: LiteLlmConfig =
 			crate::yaml::from_str(input).context("invalid LiteLLM configuration")?;
-		if config.model_list.is_empty() {
-			bail!("LiteLLM configuration does not contain any model_list entries");
-		}
-
 		let mut plan = ImportPlan::default();
+		if config.model_list.is_empty() {
+			plan.findings.push(ImportFinding {
+				source_path: "model_list".to_string(),
+				status: ImportStatus::Manual,
+				message: "LiteLLM configuration has no model_list entries, so no models were emitted; add models that LiteLLM loads from its database or defines elsewhere to llm.models manually".to_string(),
+			});
+		}
 		let mut credentials = LiteLlmCredentials::parse(config.credential_list, &mut plan.findings);
 		let use_rpm_weights = match config.router_settings.get("routing_strategy") {
 			None => true,
@@ -1339,6 +1342,7 @@ fn import_litellm_model(
 		ImportStatus::Unsupported,
 		"Unrecognized LiteLLM model field was not emitted",
 	);
+	let source_keys = params.keys().cloned().collect::<Vec<_>>();
 	let model_id = match params.remove("model") {
 		Some(Value::String(model)) => model,
 		Some(_) => {
@@ -1347,6 +1351,7 @@ fn import_litellm_model(
 				status: ImportStatus::Unsupported,
 				message: "LiteLLM model must be a string and was not emitted".to_string(),
 			});
+			report_rejected_litellm_fields(findings, source_path, &source_keys);
 			return None;
 		},
 		None => public_name.clone(),
@@ -1385,6 +1390,7 @@ fn import_litellm_model(
 					"LiteLLM model wildcard pattern {configured_pattern:?} must contain at most one wildcard, at the beginning or end; the model was not emitted"
 				),
 			});
+			report_rejected_litellm_fields(findings, source_path, &source_keys);
 			return None;
 		}
 	}
@@ -1394,6 +1400,7 @@ fn import_litellm_model(
 			status: ImportStatus::Unsupported,
 			message: format!("LiteLLM provider {provider_prefix:?} is not supported by this importer"),
 		});
+		report_rejected_litellm_fields(findings, source_path, &source_keys);
 		return None;
 	};
 	if upstream_model.contains('*') && upstream_model != "*" && upstream_model != public_name.as_str()
@@ -1405,14 +1412,51 @@ fn import_litellm_model(
 				"LiteLLM upstream wildcard rewrite from public model pattern {public_name:?} to upstream model pattern {model_id:?} cannot be represented safely and the model was not emitted"
 			),
 		});
+		report_rejected_litellm_fields(findings, source_path, &source_keys);
 		return None;
+	}
+	if params
+		.get("api_base")
+		.zip(params.get("base_url"))
+		.is_some_and(|(api_base, base_url)| api_base != base_url)
+	{
+		findings.push(ImportFinding {
+			source_path: format!("{source_path}.litellm_params.base_url"),
+			status: ImportStatus::Manual,
+			message: "LiteLLM sends chat completions to base_url but embeddings and responses to api_base, and agentgateway has one base URL per model, so the model was not emitted".to_string(),
+		});
+		report_rejected_litellm_fields(findings, source_path, &source_keys);
+		return None;
+	}
+	findings.push(mapped_litellm_field(
+		format!("{source_path}.model_name"),
+		&public_name,
+		"Mapped to the public agentgateway model name",
+	));
+	if source_keys.iter().any(|key| key == "model") {
+		findings.push(mapped_litellm_field(
+			format!("{source_path}.litellm_params.model"),
+			&model_id,
+			&format!("Mapped to agentgateway provider {provider:?}"),
+		));
 	}
 
 	let mut output_params = Map::new();
 	if !upstream_model.contains('*') {
 		output_params.insert("model".to_string(), json!(upstream_model));
 	}
+	let unmoved_params = params.clone();
 	move_litellm_provider_params(&mut params, &mut output_params);
+	for (key, value) in unmoved_params
+		.iter()
+		.filter(|(key, _)| !params.contains_key(*key))
+	{
+		findings.push(mapped_litellm_field(
+			format!("{source_path}.litellm_params.{key}"),
+			value.as_str().unwrap_or_default(),
+			"Mapped to agentgateway model params",
+		));
+	}
 	let organization = take_litellm_organization(
 		&mut params,
 		&format!("{source_path}.litellm_params.organization"),
@@ -1541,6 +1585,46 @@ fn import_litellm_model(
 		credential_name,
 		model_upstream_headers,
 	))
+}
+
+/// Reports a LiteLLM field whose value is emitted as written.
+fn mapped_litellm_field(source_path: String, value: &str, message: &str) -> ImportFinding {
+	let (status, message) = if value.contains('$') {
+		(
+			ImportStatus::Manual,
+			"LiteLLM uses this value as written, but agentgateway expands `$` in it as an environment reference when loading the config; review the emitted value",
+		)
+	} else {
+		(ImportStatus::Exact, message)
+	};
+	ImportFinding {
+		source_path,
+		status,
+		message: message.to_string(),
+	}
+}
+
+/// Reports the fields of a LiteLLM deployment that was not imported and that have no finding yet.
+fn report_rejected_litellm_fields(
+	findings: &mut Vec<ImportFinding>,
+	source_path: &str,
+	litellm_params: &[String],
+) {
+	let paths = std::iter::once(format!("{source_path}.model_name")).chain(
+		litellm_params
+			.iter()
+			.map(|key| format!("{source_path}.litellm_params.{key}")),
+	);
+	for path in paths {
+		if !findings.iter().any(|finding| finding.source_path == path) {
+			findings.push(ImportFinding {
+				source_path: path,
+				status: ImportStatus::Manual,
+				message: "LiteLLM field was not emitted because its deployment was not imported"
+					.to_string(),
+			});
+		}
+	}
 }
 
 fn split_provider(model: &str) -> (&str, &str) {
@@ -2375,6 +2459,16 @@ mod tests {
 	#[test]
 	fn reports_unmapped_top_level_and_model_fields() {
 		assert_litellm_golden("unmapped-fields");
+	}
+
+	#[test]
+	fn reports_every_field_of_imported_and_rejected_deployments() {
+		assert_litellm_golden("deployment-fields");
+	}
+
+	#[test]
+	fn reports_settings_when_model_list_is_empty() {
+		assert_litellm_golden("empty-model-list");
 	}
 
 	#[test]
