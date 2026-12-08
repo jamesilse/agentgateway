@@ -1,0 +1,62 @@
+---
+source: crates/agentgateway/src/import.rs
+description: src/tests/import/litellm/name-collision-reserved.yaml
+---
+source: litellm
+config:
+  config:
+    database:
+      url: "sqlite://data.db"
+  gateways:
+    default:
+      port: 4000
+  ui:
+    gateways: default
+  llm:
+    gateways: default
+    models:
+      - name: imported/litellm/team-chat/2
+        visibility: internal
+        provider: openAI
+        params:
+          model: gpt-4o-mini
+      - name: imported/litellm/team-chat/5
+        visibility: internal
+        provider: anthropic
+        params:
+          model: claude-haiku-4
+      - name: imported/litellm/team-chat/3
+        provider: openAI
+        params:
+          model: o1-mini
+    virtualModels:
+      - name: team-chat
+        routing:
+          weighted:
+            targets:
+              - model: imported/litellm/team-chat/2
+                weight: 1
+              - model: imported/litellm/team-chat/5
+                weight: 1
+      - name: imported/litellm/team-chat/4
+        routing:
+          weighted:
+            targets:
+              - model: imported/litellm/team-chat/3
+                weight: 1
+findings:
+  - sourcePath: "model_list[0].litellm_params.model"
+    status: unsupported
+    message: "LiteLLM provider \"unknown\" is not supported by this importer"
+  - sourcePath: "model_list[1]"
+    status: exact
+    message: Imported model deployment for team-chat
+  - sourcePath: "model_list[2]"
+    status: exact
+    message: Imported model deployment for team-chat
+  - sourcePath: "model_list[3]"
+    status: exact
+    message: Imported model deployment for imported/litellm/team-chat/3
+  - sourcePath: router_settings.model_group_alias.imported/litellm/team-chat/4
+    status: exact
+    message: "Mapped LiteLLM model group alias to imported model group \"imported/litellm/team-chat/3\""

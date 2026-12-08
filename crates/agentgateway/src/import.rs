@@ -418,12 +418,32 @@ impl ConfigImporter for LiteLlmImporter {
 			Some(Value::String(strategy)) => strategy == "simple-shuffle",
 			Some(_) => false,
 		};
+		// An internal name equal to a public model or alias name would route to that public name instead.
+		let public_names = config
+			.model_list
+			.iter()
+			.map(|model| model.model_name.clone())
+			.chain(
+				config
+					.router_settings
+					.get("model_group_alias")
+					.and_then(Value::as_object)
+					.into_iter()
+					.flat_map(|aliases| aliases.keys().cloned()),
+			)
+			.collect::<HashSet<_>>();
 		let mut counts = HashMap::<String, usize>::new();
 		for (index, model) in config.model_list.into_iter().enumerate() {
 			let source_path = format!("model_list[{index}]");
-			let deployment = counts.entry(model.model_name.clone()).or_default();
-			*deployment += 1;
-			let internal_name = imported_model_name(self.source(), &model.model_name, *deployment);
+			// Keyed by sanitized name so `a/b` and `a-b` do not share an internal name.
+			let deployment = counts.entry(sanitize_name(&model.model_name)).or_default();
+			let internal_name = loop {
+				*deployment += 1;
+				let name = imported_model_name(self.source(), &model.model_name, *deployment);
+				if !public_names.contains(&name) {
+					break name;
+				}
+			};
 			let Some((public_name, mut imported, credential_name, model_upstream_headers)) =
 				import_litellm_model(
 					internal_name.clone(),
@@ -2365,6 +2385,16 @@ mod tests {
 	#[test]
 	fn imports_litellm_model_group_aliases() {
 		assert_litellm_golden("model-group-alias");
+	}
+
+	#[test]
+	fn keeps_models_separate_when_public_names_sanitize_alike() {
+		assert_litellm_golden("name-collision");
+	}
+
+	#[test]
+	fn keeps_internal_names_off_public_model_and_alias_names() {
+		assert_litellm_golden("name-collision-reserved");
 	}
 
 	#[test]

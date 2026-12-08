@@ -1,0 +1,50 @@
+---
+source: crates/agentgateway/src/import.rs
+description: src/tests/import/litellm/name-collision.yaml
+---
+source: litellm
+config:
+  config:
+    database:
+      url: "sqlite://data.db"
+  gateways:
+    default:
+      port: 4000
+  ui:
+    gateways: default
+  llm:
+    gateways: default
+    models:
+      - name: team/chat
+        provider: openAI
+        params:
+          model: gpt-4o
+      - name: imported/litellm/team-chat/2
+        visibility: internal
+        provider: openAI
+        params:
+          model: gpt-4o-mini
+      - name: imported/litellm/team-chat/3
+        visibility: internal
+        provider: anthropic
+        params:
+          model: claude-haiku-4
+    virtualModels:
+      - name: team-chat
+        routing:
+          weighted:
+            targets:
+              - model: imported/litellm/team-chat/2
+                weight: 1
+              - model: imported/litellm/team-chat/3
+                weight: 1
+findings:
+  - sourcePath: "model_list[0]"
+    status: exact
+    message: Imported model deployment for team/chat
+  - sourcePath: "model_list[1]"
+    status: exact
+    message: Imported model deployment for team-chat
+  - sourcePath: "model_list[2]"
+    status: exact
+    message: Imported model deployment for team-chat
